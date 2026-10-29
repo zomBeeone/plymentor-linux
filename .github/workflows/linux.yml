@@ -1,0 +1,166 @@
+# The Linux version of Plymentor: built and tested on Linux (Ubuntu 24.04), its packages installed and started on other
+# distributions. The packages are this run's artifacts; a release's latest-linux.yml is signed afterwards on the release
+# computer (npm run release:sign -- --linux): the release key never comes here.
+name: Linux
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: System packages (a display for the window, FUSE for the AppImage, rpm for the .rpm)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth fuse3 rpm libgtk-3-0t64 libnss3 libgbm1 libasound2t64 libxss1 libxtst6 libsecret-1-0 libnotify4
+
+      - name: Dependencies (node-pty is compiled for Linux)
+        run: npm ci
+
+      - name: A native Stockfish 19 for the unit tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/stockfish"
+          curl -fsSL https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-linux-x86-64-universal.tar.gz | tar -xz -C "$RUNNER_TEMP/stockfish"
+          sf=$(find "$RUNNER_TEMP/stockfish" -type f -name 'stockfish*' -perm -u+x | head -1)
+          echo "STOCKFISH_PATH=$sf" >> "$GITHUB_ENV"
+          echo "uci" | "$sf" | grep -m1 "id name"
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: End to end, the app from build/ (tested as an AppImage)
+        run: |
+          # the development Electron's sandbox helper, as the packages install it (Ubuntu 24.04 restricts user namespaces)
+          sudo chown root:root node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+          xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
+
+      - name: Packages (AppImage, .deb, .rpm)
+        run: npm run dist:linux
+
+      - name: What the packages hold
+        run: |
+          ls -l release
+          cat release/latest-linux.yml
+          dpkg-deb --info release/plymentor_*_amd64.deb
+          dpkg-deb --contents release/plymentor_*_amd64.deb | grep -E 'install-update|apparmor|package-type|pty\.node|plymentor\.desktop|/plymentor$'
+          rpm -qpR release/plymentor-*.x86_64.rpm
+          rpm -qpl release/plymentor-*.x86_64.rpm | grep -E 'install-update|pty\.node|plymentor\.desktop'
+
+      - name: End to end, the AppImage
+        run: |
+          image=$(ls release/Plymentor-*-x86_64.AppImage)
+          E2E_EXE="$PWD/$image" xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
+
+      - name: End to end, the .deb installed
+        run: |
+          sudo apt-get install -y ./release/plymentor_*_amd64.deb
+          ls -l /opt/Plymentor/chrome-sandbox /opt/Plymentor/resources/install-update /etc/apparmor.d/plymentor || true
+          E2E_EXE=/opt/Plymentor/plymentor xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
+
+      - name: The test's screenshots and logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-failure
+          path: |
+            test/.tmp/*.png
+            test/.tmp/e2e-home/logs/
+            test/.tmp/e2e-result.json
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plymentor-linux
+          path: |
+            release/Plymentor-*-x86_64.AppImage
+            release/plymentor_*_amd64.deb
+            release/plymentor-*.x86_64.rpm
+            release/latest-linux.yml
+          if-no-files-found: error
+
+  distros:
+    # each package installed with the distribution's own package manager (its dependencies resolved there), and the
+    # app started: its window loads the app (in a container: without Chromium's sandbox, which containers do not allow)
+    name: Install and start (${{ matrix.name }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Debian 12, image: 'debian:12', kind: deb }
+          - { name: Ubuntu 22.04, image: 'ubuntu:22.04', kind: deb }
+          - { name: Fedora 42, image: 'fedora:42', kind: rpm }
+          - { name: openSUSE Tumbleweed, image: 'opensuse/tumbleweed', kind: rpm }
+          - { name: AppImage on Fedora 42, image: 'fedora:42', kind: appimage }
+          - { name: AppImage on Debian 12, image: 'debian:12', kind: appimage }
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plymentor-linux
+          path: packages
+
+      - name: Install
+        run: |
+          set -e
+          case "${{ matrix.image }}" in
+            debian*|ubuntu*) apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y curl xvfb ;;
+            fedora*) dnf install -y --allowerasing curl xorg-x11-server-Xvfb ;;
+            opensuse*) zypper --non-interactive install curl xorg-x11-server-Xvfb ;;
+          esac
+          case "${{ matrix.kind }}" in
+            deb) DEBIAN_FRONTEND=noninteractive apt-get install -y ./packages/plymentor_*_amd64.deb; echo "APP=/opt/Plymentor/plymentor" >> "$GITHUB_ENV" ;;
+            rpm)
+              if command -v dnf >/dev/null; then dnf install -y ./packages/plymentor-*.x86_64.rpm
+              else zypper --non-interactive install --allow-unsigned-rpm ./packages/plymentor-*.x86_64.rpm; fi
+              echo "APP=/opt/Plymentor/plymentor" >> "$GITHUB_ENV" ;;
+            appimage)
+              case "${{ matrix.image }}" in debian*) DEBIAN_FRONTEND=noninteractive apt-get install -y libgtk-3-0 libnss3 libgbm1 libasound2 libxss1 libxtst6 libsecret-1-0 libnotify4 ;; fedora*) dnf install -y gtk3 nss mesa-libgbm alsa-lib libXScrnSaver libXtst libsecret libnotify ;; esac
+              chmod +x packages/Plymentor-*-x86_64.AppImage
+              echo "APP=$PWD/$(ls packages/Plymentor-*-x86_64.AppImage)" >> "$GITHUB_ENV"
+              echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV" ;;
+          esac
+          useradd -m student
+
+      - name: Start
+        run: |
+          Xvfb :99 -screen 0 1600x1000x24 >/dev/null 2>&1 &
+          chmod -R a+rX packages
+          su student -s /bin/sh -c "cd /tmp && DISPLAY=:99 APPIMAGE_EXTRACT_AND_RUN=$APPIMAGE_EXTRACT_AND_RUN PLYMENTOR_HOME=/tmp/plymentor-home PLYMENTOR_CLAUDE_PATH=/nonexistent '$APP' --no-sandbox --remote-debugging-port=9222 > /tmp/app.log 2>&1 &"
+          shows() { curl -fs http://127.0.0.1:9222/json/list 2>/dev/null | grep -q 'app://plymentor/index.html'; }
+          for i in $(seq 1 90); do
+            if shows; then echo "The window shows the app after $i s."; ok=1; break; fi
+            sleep 1
+          done
+          sleep 8
+          cat /tmp/plymentor-home/logs/plymentor.log || true
+          if [ -z "${ok:-}" ]; then echo "The window did not show the app:"; tail -50 /tmp/app.log; exit 1; fi
+          if grep -Eq 'uncaught exception|unhandled rejection|could not start' /tmp/plymentor-home/logs/plymentor.log; then exit 1; fi
+          shows || { echo "The app has quit:"; tail -50 /tmp/app.log; exit 1; }
+          grep -q 'coach host listening' /tmp/plymentor-home/logs/plymentor.log

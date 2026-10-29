@@ -75,6 +75,9 @@ async function step(name, fn) {
     failures++;
     log(`✖ ${name}: ${e.message}`);
     await app?.page?.screenshot(join(TMP, `fail-${failures}.png`)).catch(() => {});
+    // what the window showed (in CI logs, where nobody sees the screen)
+    const shown = await app?.page?.eval(`location.hash + ' | ' + document.body.innerText.replace(/\\s+/g, ' ').slice(0, 600)`, { timeout: 5000 }).catch(err => `(no answer: ${err.message})`);
+    log(`  the window: ${shown}`);
     if (process.env.E2E_STOP_ON_FAIL) throw e;
   }
 }

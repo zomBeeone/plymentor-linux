@@ -5,6 +5,7 @@
   "private": true,
   "description": "Plymentor by Studio Nox: chess training desktop app with an AI coach (Claude Code, Codex or Antigravity CLI with your own subscription), Stockfish, your games and the coach's voice, all on your computer",
   "author": "Studio Nox",
+  "desktopName": "plymentor.desktop",
   "homepage": "https://github.com/zomBeeone/plymentor",
   "repository": {
     "type": "git",
@@ -18,6 +19,7 @@
     "start": "node scripts/build.mjs && electron .",
     "dist": "node scripts/build.mjs && electron-builder --win nsis --x64 --publish never",
     "dist:portable": "node scripts/build.mjs && electron-builder --win portable --x64 --publish never",
+    "dist:linux": "node scripts/build.mjs && electron-builder --linux AppImage deb rpm --x64 --publish never",
     "release:sign": "node scripts/sign-release.mjs",
     "site": "node scripts/site.mjs",
     "site:screenshot": "node scripts/site-screenshot.mjs",
@@ -131,6 +133,78 @@
       "perMachine": false,
       "shortcutName": "Plymentor",
       "deleteAppDataOnUninstall": false
+    },
+    "toolsets": {
+      "appimage": "1.0.3"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb",
+        "rpm"
+      ],
+      "executableName": "plymentor",
+      "icon": "build/resources/icon.png",
+      "category": "Game",
+      "synopsis": "Chess training with an AI coach and Stockfish",
+      "maintainer": "Studio Nox",
+      "vendor": "Studio Nox",
+      "syncDesktopName": true,
+      "desktop": {
+        "entry": {
+          "GenericName": "Chess trainer",
+          "Categories": "Game;BoardGame;Education;",
+          "Keywords": "chess;stockfish;coach;training;openings;"
+        }
+      },
+      "files": [
+        "!node_modules/node-pty/prebuilds/**",
+        "!node_modules/node-pty/build/{Makefile,config.gypi,*.mk,binding.Makefile}",
+        "!node_modules/node-pty/build/{node_gyp_bins,Release/obj.target,Release/.deps,Release/obj}/**"
+      ],
+      "extraResources": [
+        {
+          "from": "desktop/linux/install-update.sh",
+          "to": "install-update"
+        }
+      ]
+    },
+    "appImage": {
+      "artifactName": "Plymentor-${version}-x86_64.AppImage"
+    },
+    "deb": {
+      "artifactName": "plymentor_${version}_amd64.deb",
+      "depends": [
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0",
+        "libuuid1",
+        "libsecret-1-0",
+        "libgbm1",
+        "libasound2t64 | libasound2"
+      ],
+      "recommends": [
+        "speech-dispatcher"
+      ]
+    },
+    "rpm": {
+      "artifactName": "plymentor-${version}.x86_64.rpm",
+      "depends": [
+        "(gtk3 or libgtk-3-0)",
+        "(libnotify or libnotify4)",
+        "(nss or mozilla-nss)",
+        "(libXScrnSaver or libXss1)",
+        "(libXtst or libXtst6)",
+        "xdg-utils",
+        "at-spi2-core",
+        "(libuuid or libuuid1)",
+        "(mesa-libgbm or libgbm1)",
+        "(alsa-lib or libasound2)"
+      ]
     }
   }
 }

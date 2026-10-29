@@ -173,6 +173,7 @@ function CoachSettings({ st }) {
 
 function VoiceSettings({ st }) {
   const v = st.voice || {};
+  const linux = useStore().desktop?.platform === 'linux';
   const [progress, setProgress] = useState(null);
   const [, setVoicesLoaded] = useState(0);
   useEffect(() => {
@@ -215,7 +216,9 @@ function VoiceSettings({ st }) {
       <label class=${cls('provider', v.engine === 'browser' && 'active')}>
         <input type="radio" name="voice-engine" checked=${v.engine === 'browser'} onChange=${() => save({ voice: { engine: 'browser' } }, true)} />
         <div class="grow">
-          <div><b>System voice</b> <span class="muted">— the voices installed in Windows, in every language (Windows Settings → Time & language → Speech adds more). They sound more robotic than the natural voice.</span></div>
+          <div><b>System voice</b> <span class="muted">${linux
+            ? '— the voices of your system’s speech service (speech-dispatcher, with espeak-ng or the voices your distribution adds), in many languages. They sound more robotic than the natural voice.'
+            : '— the voices installed in Windows, in every language (Windows Settings → Time & language → Speech adds more). They sound more robotic than the natural voice.'}</span></div>
         </div>
       </label>
     </div>
@@ -236,7 +239,12 @@ function VoiceSettings({ st }) {
               <option value="">Best available for ${st.language || 'English'}${voices[0] ? ` (${voices[0].name})` : ''}</option>
               ${voices.map(x => html`<option value=${x.name}>${x.name}</option>`)}
             </select>
-            ${!voices.length && html`<small class="warn-text">Windows has no voice for ${st.language} installed.</small>`}</label>`}
+            ${!voices.length &&
+            html`<small class="warn-text">${!linux
+              ? `Windows has no voice for ${st.language} installed.`
+              : window.speechSynthesis?.getVoices().length
+                ? `Your system has no voice for ${st.language}.`
+                : 'Your system has no voices: install speech-dispatcher and espeak-ng (on Ubuntu or Debian: sudo apt install speech-dispatcher espeak-ng), then start Plymentor again.'}</small>`}</label>`}
       <label class="field"><span>Speed</span>
         <select value=${String(v.rate || 1)} onChange=${ev => save({ voice: { rate: Number(ev.currentTarget.value) } }, true)}>
           ${[0.85, 0.95, 1, 1.1, 1.2].map(r => html`<option value=${String(r)}>${r === 1 ? 'Normal' : `${r}×`}</option>`)}
@@ -341,7 +349,7 @@ function DataSettings() {
       <label class=${cls('btn', busy && 'disabled')}>${busy === 'restore' ? html`<span class="spinner"></span> Restoring…` : 'Restore a backup…'}<input type="file" accept=".sqlite,.db" style="display:none" disabled=${!!busy} onChange=${restore} /></label>
       <button class="btn ghost" onClick=${() => desktop()?.openFolder('data')}>Open the data folder</button>
     </div>
-    <small class="muted">A backup is one file with your games, analyses, reports, exercises, repertoire and app settings. The coach's notes are a text file in the data folder (users\\…\\coach-memory.md).</small>
+    <small class="muted">A backup is one file with your games, analyses, reports, exercises, repertoire and app settings. The coach's notes are a text file in the data folder (${d.platform === 'linux' ? 'users/…/coach-memory.md' : 'users\\…\\coach-memory.md'}).</small>
   </div>`;
 }
 

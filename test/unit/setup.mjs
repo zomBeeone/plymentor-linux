@@ -27,7 +27,9 @@ function findStockfish() {
     }
     return null;
   };
-  return walk(dir);
+  // on Linux a Stockfish from the distribution's package (Debian and Ubuntu put it in /usr/games)
+  const system = process.platform === 'win32' ? [] : ['/usr/games/stockfish', '/usr/bin/stockfish', '/usr/local/bin/stockfish'];
+  return walk(dir) || system.find(f => existsSync(f)) || null;
 }
 
 export const STOCKFISH = findStockfish();

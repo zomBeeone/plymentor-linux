@@ -75,7 +75,7 @@ function CoachPill({ s }) {
     text = st.signIn ? 'sign in' : st.starting ? 'starting…' : st.busy ? 'working…' : 'ready';
     kind = st.signIn ? 'warn' : st.busy || st.starting ? 'busy' : 'ok';
   } else {
-    text = st.state === 'missing' ? 'not installed' : st.state === 'exited' ? 'ended' : st.state || '…';
+    text = st.state === 'missing' ? 'not installed' : st.state === 'exited' ? 'ended' : st.state === 'looking' ? 'starting…' : st.state || '…';
     kind = st.state === 'missing' || st.state === 'exited' || st.state === 'error' || st.state === 'outdated' ? 'warn' : 'busy';
   }
   return html`<a class=${cls('pill link', kind)} href="#/settings" title=${st.message || 'Coach settings'}>${label}: ${text}</a>`;

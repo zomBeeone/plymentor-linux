@@ -7,13 +7,13 @@ export const state = {
   user: null, // the profile { id } (the desktop app has one)
   settings: null,
   status: null,
-  desktop: null, // the app: { version, home (data folder), storage, portable, exe, electron, chrome, sourceUrl }
+  desktop: null, // the app: { version, platform, home (data folder), storage, portable, exe, electron, chrome, sourceUrl }
   banner: null,
   jobs: [],
   toasts: [],
   exercisesDue: 0,
-  // the coach (run by the app's coach host): { state: offline | connecting | outdated | idle | running | exited |
-  // missing | error, busy, starting, provider, label, message }
+  // the coach (run by the app's coach host): { state: offline | connecting | outdated | idle | looking | running |
+  // exited | missing | error, busy, starting, provider, label, message }
   coachStatus: null,
   host: null, // the coach host's details { version, providers, settings, defaultInitialPrompt, home } once connected
   coachSpeaking: false, // the coach's voice is playing (voice.js)

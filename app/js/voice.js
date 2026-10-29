@@ -1,7 +1,8 @@
 // The coach's voice: plays what the coach says with its speak tool. Two engines, both on the student's computer:
 // - natural: Kokoro, a neural voice (js/voice/worker.js) — sounds human; English only; a one-time download (~330 MB;
 //   it runs on the graphics card when there is one);
-// - browser: the system's voices (Web Speech API; on Windows the voices installed in Windows) — every language.
+// - browser: the system's voices (Web Speech API; on Windows the voices installed in Windows, on Linux speech-dispatcher's)
+//   — every language.
 import { post } from './api.js';
 import { state, setState, toast } from './store.js';
 import { coachVoiceChanged } from './coachTerm.js';

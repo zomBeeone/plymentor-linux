@@ -1,6 +1,6 @@
 # Plymentor
 
-A free chess training app for Windows with an AI coach, by Studio Nox. Download it from **[plymentor.com](https://plymentor.com)** or the [latest release](https://github.com/zomBeeone/plymentor/releases/latest).
+A free chess training app for Windows and Linux with an AI coach, by Studio Nox. Download it from **[plymentor.com](https://plymentor.com)** or the [latest release](https://github.com/zomBeeone/plymentor/releases/latest).
 
 ## What it does
 
@@ -12,7 +12,7 @@ A free chess training app for Windows with an AI coach, by Studio Nox. Download 
 - **Openings.** Search openings by name or ECO code, explore them with Stockfish's evaluation, your own games and your own game database (a Scid 5 database you add, read on your computer), and keep White and Black repertoires that you drill with spaced repetition.
 - **Your data stays with you.** No account and no Plymentor server: your games, analyses, notes and settings stay on your computer. Updates are signed by Studio Nox and install only when you say so.
 
-**Requirements:** Windows 10 or 11 (64-bit). For the coach, an account with one of the providers: a Claude Pro or Max subscription (Claude Code), ChatGPT Plus or Pro (Codex CLI), or a Google account (Antigravity CLI). Plymentor installs the coach program for you with its maker's official installer.
+**Requirements:** Windows 10 or 11 (64-bit), or 64-bit Linux — the AppImage runs on most distributions; the .deb is for Ubuntu 22.04 and later and Debian 12 and later, the .rpm for Fedora and openSUSE. For the coach, an account with one of the providers: a Claude Pro or Max subscription (Claude Code), ChatGPT Plus or Pro (Codex CLI), or a Google account (Antigravity CLI). Plymentor installs the coach program for you with its maker's official installer. On Linux the coach's system voices come from speech-dispatcher (the natural voice needs nothing).
 
 ## Licence
 

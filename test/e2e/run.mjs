@@ -11,12 +11,15 @@
 //
 // Run: npm run build && npm run test:e2e            (the app from build/, with the Electron of node_modules)
 //      E2E_EXE=release\win-unpacked\Plymentor.exe npm run test:e2e   (a packaged app; the portable .exe works too)
+//      Linux: E2E_EXE=release/linux-unpacked/plymentor, release/Plymentor-<v>-x86_64.AppImage or, the .deb or .rpm
+//      installed, /opt/Plymentor/plymentor (the updates then those of that kind of copy: the AppImage's own, the
+//      package's; the unpacked app and build/ are tested as an AppImage)
 //      E2E_VOICE=1 also downloads and tests the natural voice (~90 MB); E2E_ONLINE=1 downloads games from Lichess.
 // Everything happens in test/.tmp (PLYMENTOR_HOME, and PLYMENTOR_LEGACY_HOME for the Chess Coach 1.x data): your own
 // data is never touched.
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdirSync, rmSync, readFileSync, readdirSync, existsSync, writeFileSync, copyFileSync, statSync } from 'node:fs';
-import { join, dirname, delimiter } from 'node:path';
+import { join, dirname, delimiter, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -25,7 +28,7 @@ import { App, sleep } from './cdp.mjs';
 import { startFakeGitHub } from './fake-github.mjs';
 import { makeEpub, makePdf, makeScannedPdf } from './make-books.mjs';
 import { extract7z } from '../../desktop/gigabase/sevenzip.js';
-import { hashFile, portableName, setupName, signRelease } from '../../desktop/update-manifest.js';
+import { LINUX_FILES, appImageName, hashFile, portableName, setupName, signRelease } from '../../desktop/update-manifest.js';
 import { APP_VERSION, LOCAL_PROFILE_ID } from '../../shared/protocol.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -35,7 +38,12 @@ const LEGACY = join(TMP, 'e2e-legacy'); // where Chess Coach 1.x kept its data
 const DOWNLOADS = join(TMP, 'e2e-downloads');
 const SCID = join(TMP, 'e2e-scid'); // a game database the student downloaded and unpacked themselves
 const fixture = readFileSync(join(ROOT, 'test', 'fixtures', 'games.pgn'), 'utf8');
-const EXE = process.env.E2E_EXE ? join(ROOT, process.env.E2E_EXE) : join(ROOT, 'node_modules', 'electron', 'dist', 'electron.exe');
+const LINUX = process.platform === 'linux';
+const given = process.env.E2E_EXE;
+const EXE = given ? (isAbsolute(given) ? given : join(ROOT, given)) : join(ROOT, 'node_modules', 'electron', 'dist', LINUX ? 'electron' : 'electron.exe');
+// Linux: which updates the copy under test has (PLYMENTOR_UPDATE_MODE for the test's stand-in for GitHub)
+const LINUX_MODE = !LINUX ? null : given?.startsWith('/opt/') ? (existsSync('/usr/bin/dpkg') && existsSync('/var/lib/dpkg/info/plymentor.list') ? 'deb' : 'rpm') : 'appimage';
+const RUNS_APPIMAGE = LINUX && /\.AppImage$/.test(given || '');
 const ARGS = process.env.E2E_EXE ? [] : [ROOT];
 const ENV = {
   PLYMENTOR_HOME: HOME,
@@ -43,6 +51,8 @@ const ENV = {
   PLYMENTOR_CLAUDE_PATH: join(ROOT, 'test', 'e2e', 'fake-cli.mjs'), // the fake coach (a script: runs on this Node.js)
   PLYMENTOR_DOWNLOAD_DIR: DOWNLOADS,
   PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH}`,
+  // Linux: the AppImage's applications-menu entry goes into the test's folder
+  ...(LINUX ? { XDG_DATA_HOME: join(TMP, 'e2e-xdg-data') } : {}),
 };
 
 let failures = 0;
@@ -101,6 +111,53 @@ function makeScidDatabase() {
 const PORTABLE = /portable\.exe$/i.test(process.env.E2E_EXE || '');
 const NEXT = APP_VERSION.replace(/\d+$/, n => String(Number(n) + 1)); // the test's update
 const sha256 = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+// the name of the file of the update the copy under test downloads
+const UPDATE_FILE = LINUX ? LINUX_FILES[LINUX_MODE](NEXT) : PORTABLE ? portableName(NEXT) : setupName(NEXT);
+
+/**
+ * Linux: the next AppImage, made from an AppImage the way a new version is — its content (without the blockmap the
+ * build appends) with 40 kB changed and 20 kB more, and a blockmap appended again —, so that the update downloads only
+ * those parts. Returns latest-linux.yml's entry for it.
+ */
+async function nextAppImage(old, file) {
+  const bytes = readFileSync(old);
+  const content = bytes.subarray(0, bytes.length - 4 - bytes.readUInt32BE(bytes.length - 4));
+  const at = Math.floor(content.length / 3);
+  writeFileSync(file, Buffer.concat([content.subarray(0, at), randomBytes(40 << 10), content.subarray(at + (40 << 10)), randomBytes(20 << 10)]));
+  return buildBlockMap(file, 'deflate'); // { size, sha512, blockMapSize }
+}
+
+/** Linux: this version's release (the up-to-date check only reads its latest-linux.yml) and the next one's files. */
+async function linuxReleases(github, dir) {
+  // the AppImage being updated: the one under test, or (build/, linux-unpacked, a package) a stand-in for it
+  let old = given && RUNS_APPIMAGE ? EXE : join(dir, appImageName(APP_VERSION));
+  if (!RUNS_APPIMAGE) {
+    writeFileSync(old, randomBytes(3 << 20));
+    await buildBlockMap(old, 'deflate');
+    if (LINUX_MODE === 'appimage') ENV.APPIMAGE = old; // (what an AppImage's runtime sets)
+  }
+  const files = { appimage: join(dir, appImageName(NEXT)), deb: join(dir, LINUX_FILES.deb(NEXT)), rpm: join(dir, LINUX_FILES.rpm(NEXT)) };
+  const image = await nextAppImage(old, files.appimage);
+  writeFileSync(files.deb, randomBytes(2 << 20));
+  writeFileSync(files.rpm, randomBytes(2 << 20));
+  const current = await hashFile(old);
+  github.release(APP_VERSION, { 'latest-linux.yml': JSON.stringify({ version: APP_VERSION, files: [{ url: appImageName(APP_VERSION), ...current }], path: appImageName(APP_VERSION), sha512: current.sha512 }) });
+  const publish = async key => {
+    const [deb, rpm] = await Promise.all([hashFile(files.deb), hashFile(files.rpm)]);
+    const notes = `${NEXT} — 2026-10-29 — the test's update\n\n- **New:** something better.`;
+    const entries = [
+      { url: appImageName(NEXT), sha512: image.sha512, size: image.size, blockMapSize: image.blockMapSize },
+      { url: LINUX_FILES.deb(NEXT), ...deb },
+      { url: LINUX_FILES.rpm(NEXT), ...rpm },
+    ];
+    const signed = signRelease({ platform: 'linux', version: NEXT, date: '2026-10-29', notes, appimage: image, deb, rpm }, key);
+    github.release(NEXT, {
+      'latest-linux.yml': JSON.stringify({ version: NEXT, files: entries, path: appImageName(NEXT), sha512: image.sha512, releaseDate: new Date().toISOString(), plymentor: signed }),
+      ...Object.fromEntries(Object.values(files).map(f => [f.split(/[\\/]/).pop(), readFileSync(f)])),
+    });
+  };
+  return { files: { ...files, update: files[LINUX_MODE] }, publish };
+}
 
 /**
  * The test's updates: a release key of its own, a stand-in for GitHub where this version is the newest, the
@@ -113,10 +170,13 @@ async function setUpUpdates() {
   const github = await startFakeGitHub();
   ENV.PLYMENTOR_UPDATE_URL = github.url;
   ENV.PLYMENTOR_UPDATE_KEY = keys[0].publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
-  if (!PORTABLE) ENV.PLYMENTOR_UPDATE_MODE = 'installed'; // (the portable .exe is portable by itself)
+  if (LINUX) ENV.PLYMENTOR_UPDATE_MODE = LINUX_MODE;
+  else if (!PORTABLE) ENV.PLYMENTOR_UPDATE_MODE = 'installed'; // (the portable .exe is portable by itself)
   const dir = join(TMP, 'e2e-release');
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
+  const pems = { key: keys[0].privateKey.export({ type: 'pkcs8', format: 'pem' }), otherKey: keys[1].privateKey.export({ type: 'pkcs8', format: 'pem' }) };
+  if (LINUX) return { github, ...(await linuxReleases(github, dir)), ...pems };
   const files = { old: join(dir, setupName(APP_VERSION)), setup: join(dir, setupName(NEXT)), portable: join(dir, portableName(NEXT)) };
   const old = randomBytes(3 << 20);
   writeFileSync(files.old, old);
@@ -192,6 +252,12 @@ async function main() {
     assert(env.node === 'undefined', 'the window has no Node.js');
     const p = await page.waitFor(`(t => /Stockfish/.test(t) && t)([...document.querySelectorAll('.status-pills .pill')].map(e => e.innerText).join(' | '))`, { timeout: 60000, what: 'the engine pill' });
     assert(/Multithread/i.test(p), p);
+    if (RUNS_APPIMAGE) {
+      // the AppImage puts itself in the applications menu
+      const entry = join(ENV.XDG_DATA_HOME, 'applications', 'plymentor.desktop');
+      for (const t0 = Date.now(); !existsSync(entry) && Date.now() - t0 < 10000; ) await sleep(200);
+      assert(existsSync(entry) && readFileSync(entry, 'utf8').includes(`Exec="${EXE}" %U`), `the menu entry: ${existsSync(entry) ? readFileSync(entry, 'utf8') : 'none'}`);
+    }
   });
 
   await step('the coach starts and greets through the tools (fake coach, real MCP server)', async () => {
@@ -632,7 +698,10 @@ async function main() {
       const t = setTimeout(() => resolve('still running'), 60000);
       second.on('exit', c => (clearTimeout(t), resolve(c)));
     });
-    if (code === 'still running') execFileSync('taskkill', ['/PID', String(second.pid), '/T', '/F'], { stdio: 'ignore' });
+    if (code === 'still running') {
+      if (LINUX) second.kill('SIGKILL');
+      else execFileSync('taskkill', ['/PID', String(second.pid), '/T', '/F'], { stdio: 'ignore' });
+    }
     assert(code === 0, `the second copy: ${code}`);
     log(`  (the second copy ended after ${((Date.now() - t0) / 1000).toFixed(1)} s)`);
     assert((await page.eval('document.querySelector(".topbar") ? 1 : 0')) === 1, 'the first window still works');
@@ -644,6 +713,7 @@ async function main() {
   });
 
   const bar = () => page.eval(`document.querySelector('.update-bar')?.innerText || ''`);
+  const nothingSent = () => [setupName(NEXT), portableName(NEXT), ...Object.values(LINUX_FILES).map(name => name(NEXT))].every(n => !updates.github.sent.has(n));
   await step('updates: Plymentor asks (a stand-in for) GitHub, sends nothing about the student, and is up to date', async () => {
     await go(page, '#/settings');
     await page.waitFor(`[...document.querySelectorAll('.card h2')].some(h => h.textContent === 'Updates')`, { what: 'Settings → Updates' });
@@ -651,7 +721,8 @@ async function main() {
     await page.click('button', 'Check for updates');
     await page.waitFor(`window.ccToasts.some(t => t.includes('Plymentor ${APP_VERSION} is the newest version'))`, { timeout: 30000, what: 'the "newest version" toast' });
     const asked = updates.github.requests;
-    assert(asked.some(r => r.path.endsWith('/releases.atom')) && asked.some(r => r.path.endsWith(`/v${APP_VERSION}/latest.yml`)), `what was asked: ${asked.map(r => r.path).join(', ')}`);
+    const channel = LINUX ? 'latest-linux.yml' : 'latest.yml';
+    assert(asked.some(r => r.path.endsWith('/releases.atom')) && asked.some(r => r.path.endsWith(`/v${APP_VERSION}/${channel}`)), `what was asked: ${asked.map(r => r.path).join(', ')}`);
     assert(asked.every(r => !r.headers.authorization && !r.headers.cookie), 'no token, no cookies');
     assert(asked.every(r => !r.headers['x-user-staging-id'] || r.headers['x-user-staging-id'] === '00000000-0000-0000-0000-000000000000'), 'no identifier of this installation');
     assert(!(await bar()), 'no update offered');
@@ -662,25 +733,30 @@ async function main() {
     await page.click('button', 'Check for updates');
     await page.waitFor(`window.ccToasts.some(t => /could not look for updates: .*Studio Nox’s key/.test(t))`, { timeout: 30000, what: 'the refusal' });
     assert(!(await bar()), 'no update offered');
-    assert(!updates.github.sent.has(setupName(NEXT)) && !updates.github.sent.has(portableName(NEXT)), 'nothing downloaded');
+    assert(nothingSent(), 'nothing downloaded');
   });
 
-  await step(`updates: ${NEXT} is offered; on the student's yes ${PORTABLE ? 'the new .exe' : 'only its changed parts'} downloaded and checked, the games backed up, and the ${PORTABLE ? 'new .exe started' : 'installer started'} as Plymentor closes`, async () => {
+  const PACKAGE = LINUX_MODE === 'deb' || LINUX_MODE === 'rpm';
+  const whole = PORTABLE || PACKAGE; // downloaded whole (else only the changed parts)
+  const what = PORTABLE ? 'the new .exe' : PACKAGE ? `the new .${LINUX_MODE}` : 'only its changed parts';
+  const then = PORTABLE ? 'new .exe started' : LINUX_MODE === 'appimage' ? 'new AppImage put in place and started' : PACKAGE ? 'package installed through pkexec' : 'installer started';
+  await step(`updates: ${NEXT} is offered; on the student's yes ${what} downloaded and checked, the games backed up, and the ${then} as Plymentor closes`, async () => {
     await updates.publish(updates.key);
     await page.click('button', 'Check for updates');
     await page.waitFor(`/Plymentor ${NEXT.replaceAll('.', '\\.')} is available/.test(document.querySelector('.update-bar')?.innerText || '')`, { timeout: 30000, what: 'the update bar' });
     // the notes of the signed release (not the feed's)
     await page.click('.update-bar button', 'What’s new');
     await page.waitFor(`/something better/.test(document.querySelector('.update-notes')?.innerText || '')`, { what: 'the release notes' });
-    assert(!updates.github.sent.has(setupName(NEXT)) && !updates.github.sent.has(portableName(NEXT)), 'nothing downloaded before the student says so');
+    assert(nothingSent(), 'nothing downloaded before the student says so');
     await page.click('.update-bar button', PORTABLE ? 'Download' : 'Update');
-    await page.waitFor(`/is (ready|downloaded)/.test(document.querySelector('.update-bar')?.innerText || '')`, { timeout: 60000, what: 'the downloaded update' });
+    await page.waitFor(`/is (ready|downloaded)/.test(document.querySelector('.update-bar')?.innerText || '')`, { timeout: 120000, what: 'the downloaded update' });
     const sent = updates.github.sent;
-    if (PORTABLE) assert(sent.get(portableName(NEXT)) === statSync(updates.files.portable).size, `the new .exe: ${sent.get(portableName(NEXT))} bytes`);
+    const updateFile = LINUX ? updates.files.update : PORTABLE ? updates.files.portable : updates.files.setup;
+    const full = statSync(updateFile).size;
+    const got = sent.get(UPDATE_FILE) || 0;
+    if (whole) assert(got === full, `${UPDATE_FILE}: ${got} of ${full} bytes`);
     else {
-      const full = statSync(updates.files.setup).size;
-      const got = sent.get(setupName(NEXT)) || 0;
-      assert(got > 0 && got < full / 4, `only the changed parts of the installer: ${got} of ${full} bytes`);
+      assert(got > 0 && got < full / 4, `only the changed parts of ${UPDATE_FILE}: ${got} of ${full} bytes`);
       assert(/To download: /.test(readFileSync(join(HOME, 'logs', 'plymentor.log'), 'utf8')), 'a differential download in the log');
     }
     const bad = errorsOf(page);
@@ -690,9 +766,19 @@ async function main() {
     const code = await app.waitForExit(30000);
     assert(code === 0, `exit code ${code}`);
     const run = JSON.parse(readFileSync(join(HOME, 'update-test-install.json'), 'utf8'));
-    assert(sha256(run.file) === sha256(PORTABLE ? updates.files.portable : updates.files.setup), `the signed file: ${run.file}`);
-    if (PORTABLE) assert(run.args.length === 1 && /^--replacing=\d+$/.test(run.args[0]), `the new .exe's arguments: ${run.args}`);
-    else assert(JSON.stringify(run.args) === '["--updated","/S","--force-run"]', `the installer's arguments: ${run.args}`);
+    if (PACKAGE) {
+      // pkexec runs the package's own helper as root with the downloaded package and its SHA-512; then Plymentor again
+      assert(run.file === '/bin/sh' && run.args[1] === '/usr/bin/pkexec /bin/sh "$1" "$2" "$3" "$4"; exec "$5" "$6"', `the command: ${run.file} ${run.args}`);
+      assert(run.args[3] === join(dirname(EXE), 'resources', 'install-update') && existsSync(run.args[3]), `the helper: ${run.args[3]}`);
+      assert(sha256(run.args[4]) === sha256(updateFile), `the signed package: ${run.args[4]}`);
+      assert(run.args[5] === createHash('sha512').update(readFileSync(updateFile)).digest('hex') && run.args[6] === LINUX_MODE, 'its SHA-512 and kind');
+      assert(run.args[7] === EXE && /^--replacing=\d+$/.test(run.args[8]), `Plymentor starts again: ${run.args.slice(7)}`);
+    } else {
+      assert(sha256(run.file) === sha256(updateFile), `the signed file: ${run.file}`);
+      if (PORTABLE || LINUX) assert(run.args.length === 1 && /^--replacing=\d+$/.test(run.args[0]), `the new program's arguments: ${run.args}`);
+      else assert(JSON.stringify(run.args) === '["--updated","/S","--force-run"]', `the installer's arguments: ${run.args}`);
+      if (LINUX) assert(run.target?.file === join(dirname(run.appImage), appImageName(NEXT)) && run.target.replaces === run.appImage, `the new AppImage's place: ${JSON.stringify(run.target)}`);
+    }
     const backups = readdirSync(join(HOME, 'backups'));
     assert(backups.length === 1 && new RegExp(`^plymentor-${APP_VERSION}-before-${NEXT}-\\d{4}-\\d{2}-\\d{2}\\.sqlite$`).test(backups[0]), `the backup: ${backups}`);
     assert(readFileSync(join(HOME, 'backups', backups[0])).subarray(0, 15).toString() === 'SQLite format 3', 'a SQLite file');
@@ -710,7 +796,24 @@ async function main() {
     assert(!bad.length, JSON.stringify(bad.slice(0, 8), null, 1));
   });
 
-  if (!PORTABLE)
+  if (LINUX)
+    await step('the first start after an update: the window opens and says so, and the downloaded update goes', async () => {
+      await page.eval('(window.close(), true)');
+      assert((await app.waitForExit(20000)) === 0, 'Plymentor closed');
+      writeFileSync(join(HOME, 'update.json'), JSON.stringify({ auto: true, lastVersion: '0.9.0' }));
+      const pending = join(HOME, 'update-cache', 'plymentor-updater', 'pending');
+      assert(existsSync(pending), 'the download of before is there');
+      app = await launch({ timeout: 30000 });
+      page = app.page;
+      await appReady(page);
+      await page.waitFor(`[...document.querySelectorAll('.toasts .toast')].some(t => t.textContent.includes('Plymentor was updated to ${APP_VERSION}.'))`, { timeout: 15000, what: 'the "updated" toast' });
+      for (const t0 = Date.now(); existsSync(pending) && Date.now() - t0 < 30000; ) await sleep(250);
+      assert(!existsSync(pending), 'the downloaded update removed');
+      assert(!/uncaught exception|unhandled rejection/.test(readFileSync(join(HOME, 'logs', 'plymentor.log'), 'utf8')), 'no uncaught error in the log');
+      const bad = errorsOf(page);
+      assert(!bad.length, JSON.stringify(bad.slice(0, 8), null, 1));
+    });
+  else if (!PORTABLE)
     await step('the first start after an update, with the installer still finishing: the window opens and says so, and the installer goes once it has quit', async () => {
       // (removing the installer as the app starts, while it still runs, Windows refuses: the start must not stop there
       // and leave no window)

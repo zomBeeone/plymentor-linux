@@ -13,7 +13,8 @@ export class App {
   static async launch({ exe, args = [], env = {}, port = 9333 + Math.floor(Math.random() * 500), timeout = 90_000 } = {}) {
     const base = { ...process.env };
     delete base.ELECTRON_RUN_AS_NODE; // set in VS Code's terminals and tasks: the app would start as plain Node.js
-    const proc = spawn(exe, [...args, `--remote-debugging-port=${port}`], { env: { ...base, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    // (on Linux in a process group of its own: kill() ends everything the app started)
+    const proc = spawn(exe, [...args, `--remote-debugging-port=${port}`], { env: { ...base, ...env }, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     const app = new App(proc, port);
     proc.stdout.on('data', d => (app.output += d));
     proc.stderr.on('data', d => (app.output += d));
@@ -78,7 +79,7 @@ export class App {
     if (this.exitCode !== null) return;
     try {
       if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(this.proc.pid), '/T', '/F'], { stdio: 'ignore' });
-      else this.proc.kill();
+      else process.kill(-this.proc.pid, 'SIGKILL');
     } catch {
       /* gone */
     }

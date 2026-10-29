@@ -5,10 +5,10 @@
 //   private file system), the natural voice's model — stays the same between starts.
 // - Runs the coach host (host.js): the coach CLI in a pseudo-terminal, the MCP bridge on 127.0.0.1, CLI installation,
 //   the coach's settings and notes. The window talks to it over an Electron message port.
-// - Keeps everything on this computer, in %LOCALAPPDATA%\Plymentor (PLYMENTOR_HOME overrides it, e.g. for tests):
-//   app\ (the window's storage), users\ (the coach's settings and notes), coach-workspace\, logs\, gigabase\ (the game
-//   database the student added, for the opening explorer — see gigabase/manager.js), backups\ (the games, saved before
-//   each update), update.json.
+// - Keeps everything on this computer, in %LOCALAPPDATA%\Plymentor — on Linux ~/.local/share/Plymentor —
+//   (PLYMENTOR_HOME overrides it, e.g. for tests): app\ (the window's storage), users\ (the coach's settings and notes),
+//   coach-workspace\, logs\, gigabase\ (the game database the student added, for the opening explorer — see
+//   gigabase/manager.js), backups\ (the games, saved before each update), update.json.
 // - Looks for updates on Plymentor's GitHub releases and installs one when the student says so (updates.js).
 import { app, BrowserWindow, Menu, MessageChannelMain, dialog, ipcMain, protocol, session, shell, utilityProcess } from 'electron';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -18,9 +18,19 @@ import { dirname, extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOME_DIR, userDir } from './store.js';
 import { CoachHost } from './host.js';
+import { loginShellPath } from './cli.js';
+import { addAppImageToMenu } from './linux-menu.js';
 import { GameDatabases } from './gigabase/manager.js';
 import { Updates } from './updates.js';
 import { APP_ORIGIN, APP_VERSION, LOCAL_PROFILE_ID } from '../shared/protocol.js';
+
+const LINUX = process.platform === 'linux';
+// Linux: the system's voices come from speech-dispatcher, which Chromium uses only when asked to; and the coach
+// programs may be on the PATH the student's shell sets up, which the app asks for now (it takes a moment).
+if (LINUX) {
+  app.commandLine.appendSwitch('enable-speech-dispatcher');
+  loginShellPath();
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url)); // build/desktop (inside app.asar when packaged)
 const APP_DIR = join(HERE, '..', 'app'); // build/app
@@ -292,10 +302,11 @@ const FOLDERS = {
 
 ipcMain.handle('app-info', () => ({
   version: APP_VERSION,
+  platform: process.platform,
   home: HOME_DIR,
   storage: app.getPath('userData'),
   portable: !!process.env.PORTABLE_EXECUTABLE_FILE,
-  exe: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath,
+  exe: process.env.PORTABLE_EXECUTABLE_FILE || (LINUX && process.env.APPIMAGE) || process.execPath,
   electron: process.versions.electron,
   chrome: process.versions.chrome,
   sourceUrl: SOURCE_URL,
@@ -334,14 +345,14 @@ ipcMain.handle('gigabase', async (event, method, args) => {
     case 'status':
       return databases.status();
     case 'add': {
-      // the student picks the file in Windows' own dialog; the window never names a path
-      // (PLYMENTOR_PICK_FILE: the file the end-to-end test "picks")
+      // the student picks the file in the system's own dialog; the window never names a path
+      // (PLYMENTOR_PICK_FILE: the file the end-to-end test "picks"). Linux's dialogs match extensions case by case.
       let file = process.env.PLYMENTOR_PICK_FILE;
       if (!file) {
         const r = await dialog.showOpenDialog(win, {
           title: 'Add a game database',
           properties: ['openFile'],
-          filters: [{ name: 'Scid 5 database (.si5) or a 7z archive with one', extensions: ['si5', '7z'] }],
+          filters: [{ name: 'Scid 5 database (.si5) or a 7z archive with one', extensions: LINUX ? ['si5', 'SI5', '7z', '7Z'] : ['si5', '7z'] }],
         });
         file = r.canceled ? null : r.filePaths[0];
       }
@@ -603,4 +614,6 @@ if (app.hasSingleInstanceLock())
     starting = false;
     hardenUpdateSession();
     updates.start();
+    // Linux: the AppImage in the applications menu, with its icon (also after it moved or was updated)
+    if (LINUX && app.isPackaged && process.env.APPIMAGE) addAppImageToMenu({ appImage: process.env.APPIMAGE, icon: join(APP_DIR, 'assets', 'icon.png'), log });
   });

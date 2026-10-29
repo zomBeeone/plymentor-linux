@@ -26,6 +26,7 @@ function fillHandle(handle, busy) {
 
 const STATE_TEXT = {
   connecting: 'Connecting…',
+  looking: 'Starting…',
   offline: 'Not connected',
   outdated: 'Restart the app',
   running: 'Ready',
@@ -51,7 +52,7 @@ export function TerminalCoach(props) {
   const label = st.label || s.host?.providers?.[s.host?.settings?.provider]?.label || 'Coach';
   const name = st.name || s.host?.providers?.[st.provider]?.name || label;
   const pill = st.state === 'running' ? (st.signIn ? 'Sign in' : st.starting ? 'Starting…' : st.busy ? 'Working…' : 'Ready') : STATE_TEXT[st.state] || st.state;
-  const pillKind = st.state === 'running' ? (st.signIn ? 'warn' : st.busy || st.starting ? 'busy' : 'ok') : st.state === 'connecting' ? 'busy' : 'warn';
+  const pillKind = st.state === 'running' ? (st.signIn ? 'warn' : st.busy || st.starting ? 'busy' : 'ok') : st.state === 'connecting' || st.state === 'looking' ? 'busy' : 'warn';
   // The coach has not started working yet: signing in for the first time, or its start-up prompt went astray.
   const offerStart = st.state === 'running' && (st.signIn || st.offerStart) && !st.busy;
 
@@ -69,7 +70,7 @@ export function TerminalCoach(props) {
 
   const quick = (props.quick || []).filter(Boolean);
   const blocked = st.state !== 'running';
-  const cantAsk = ['missing', 'connecting', 'offline', 'outdated'].includes(st.state); // otherwise a request (re)starts the session
+  const cantAsk = ['missing', 'connecting', 'looking', 'offline', 'outdated'].includes(st.state); // otherwise a request (re)starts the session
   const voiceOn = !!s.settings?.voice?.enabled;
 
   let overlay = null;
@@ -82,7 +83,7 @@ export function TerminalCoach(props) {
       <p class="muted">Plymentor can install it for you with its maker's official installer. You can also pick another coach in <a href="#/settings">Settings</a>.</p>
       ${installLog !== null ? html`<pre class="install-log">${installLog || 'Starting the installer…'}</pre>` : html`<button class="btn primary" onClick=${install}>Install ${label}</button>`}
     </div>`;
-  else if (st.state === 'connecting') overlay = null;
+  else if (st.state === 'connecting' || st.state === 'looking') overlay = null;
   else if (blocked)
     overlay = html`<div class="card">
       <p>${st.message || 'The coach session is not running.'}</p>

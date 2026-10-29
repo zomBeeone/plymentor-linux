@@ -2,13 +2,20 @@
 //   %LOCALAPPDATA%\Plymentor\users\<profile id>\settings.json    the coach's settings (which coach, models, start-up prompt)
 //   %LOCALAPPDATA%\Plymentor\users\<profile id>\coach-memory.md  the coach's notes about the student
 //                                                  coach-memory.previous.md  the notes before the coach last rewrote them
-// (Outside OneDrive. The profile id is a UUID checked before it is used in a path; the app has one profile,
-// LOCAL_PROFILE_ID in shared/protocol.js. PLYMENTOR_HOME moves everything elsewhere, e.g. for tests.)
+// (Outside OneDrive. On Linux the data folder is ~/.local/share/Plymentor — $XDG_DATA_HOME/Plymentor. The profile id is
+// a UUID checked before it is used in a path; the app has one profile, LOCAL_PROFILE_ID in shared/protocol.js.
+// PLYMENTOR_HOME moves everything elsewhere, e.g. for tests.)
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 
-const localAppData = name => (process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, name) : join(homedir(), `.${name.toLowerCase()}`));
+/** Where the user's application data goes: %LOCALAPPDATA% on Windows, the XDG data folder elsewhere. */
+export function dataRoot(env = process.env, platform = process.platform) {
+  if (platform === 'win32') return env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+  // (the XDG specification ignores a relative XDG_DATA_HOME)
+  return env.XDG_DATA_HOME && isAbsolute(env.XDG_DATA_HOME) ? env.XDG_DATA_HOME : join(homedir(), '.local', 'share');
+}
+const localAppData = name => join(dataRoot(), name);
 export const HOME_DIR = process.env.PLYMENTOR_HOME || localAppData('Plymentor');
 // The folder of Chess Coach, this app's earlier name: its version 1.x kept its data there (data\coach.db, config.json),
 // the npm copies of the coach programs it installed (cli\) and its portable Node.js (runtime\). Only read, for the 1.x

@@ -89,10 +89,18 @@ export function UpdateBanner() {
 // the release notes without their title line ("1.0.0 — 2026-10-23 — …")
 const notesOf = r => r.notes.replace(/^[^\n]*\n/, '').trim() || r.notes;
 
+// what "Restart and update" does, per kind of copy (Windows: installed; Linux: the AppImage, a .deb or .rpm package)
+const READY = {
+  installed: 'Plymentor closes, installs it and starts again — your games and settings stay as they are.',
+  appimage: 'Plymentor closes, puts the new AppImage in place of this one and starts again — your games and settings stay as they are.',
+  package: 'Plymentor closes and installs the new package — your system asks for your password, as for any program it installs —, then starts again. Your games and settings stay as they are.',
+};
+
 /** What the student can do now with the update (the bar and Settings show the same). */
 function UpdateNow({ u, busy, setBusy }) {
   const r = u.release;
   const portable = u.mode === 'portable';
+  const pkg = u.mode === 'deb' || u.mode === 'rpm';
   const install = async () => {
     setBusy('backup');
     try {
@@ -107,7 +115,7 @@ function UpdateNow({ u, busy, setBusy }) {
   };
   if (busy === 'backup') return html`<span class="spinner"></span><span>Backing up your games before the update…</span><span class="spacer"></span>`;
   if (busy === 'install' || u.state === 'installing')
-    return html`<span class="spinner"></span><span>${portable ? `Starting Plymentor ${r.version}…` : `Plymentor closes to install ${r.version}, then starts again…`}</span><span class="spacer"></span>`;
+    return html`<span class="spinner"></span><span>${portable ? `Starting Plymentor ${r.version}…` : pkg ? `Plymentor closes to install ${r.version} (your system asks for your password), then starts again…` : `Plymentor closes to install ${r.version}, then starts again…`}</span><span class="spacer"></span>`;
   if (u.state === 'downloading') {
     const p = u.progress || {};
     const pct = p.total ? Math.min(100, (100 * p.transferred) / p.total) : 0;
@@ -120,15 +128,28 @@ function UpdateNow({ u, busy, setBusy }) {
       ? html`<span><b>Plymentor ${r.version}</b> is downloaded, next to this one: ${u.file}. The old .exe stays; you can delete it afterwards.</span><span class="spacer"></span>
           <button class="btn small primary" onClick=${install}>Start it now</button>
           <button class="btn small ghost" onClick=${() => update('show-file').catch(fail)}>Show in folder</button>`
-      : html`<span><b>Plymentor ${r.version}</b> is ready. Plymentor closes, installs it and starts again — your games and settings stay as they are.</span><span class="spacer"></span>
+      : html`<span><b>Plymentor ${r.version}</b> is ready. ${READY[pkg ? 'package' : u.mode] || READY.installed}</span><span class="spacer"></span>
           <button class="btn small primary" onClick=${install}>Restart and update</button>`;
   if (u.state === 'checking') return html`<span class="spinner"></span><span>Looking for updates…</span><span class="spacer"></span>`;
+  if (!r.download && pkg)
+    return html`<span><b>Plymentor ${r.version}</b> is available. Installing the new package needs pkexec (PolicyKit), which is not on this computer: get it from the release’s page.</span><span class="spacer"></span>
+      <button class="btn small primary" onClick=${() => update('open-page').catch(fail)}>Get the package</button>`;
   if (!r.download)
     return html`<span><b>Plymentor ${r.version}</b> is available. It comes as an installer: install it once, and the next updates come by themselves — your games and settings stay.</span><span class="spacer"></span>
       <button class="btn small primary" onClick=${() => update('open-page').catch(fail)}>Get the installer</button>`;
-  return html`<span><b>Plymentor ${r.version}</b> is available${portable ? ` (${mb(r.size)})` : ''}.${u.error ? html` <span class="update-error">${u.error}</span>` : ''}</span><span class="spacer"></span>
+  return html`<span><b>Plymentor ${r.version}</b> is available${portable || pkg ? ` (${mb(r.size)})` : ''}.${u.error ? html` <span class="update-error">${u.error}</span>` : ''}</span><span class="spacer"></span>
     <button class="btn small primary" onClick=${() => update('download').catch(fail)}>${portable ? 'Download' : 'Update'}</button>`;
 }
+
+// what Settings → Updates says about this copy
+const KIND = { portable: ' (portable)', installed: '', appimage: ' (AppImage)', deb: ' (.deb package)', rpm: ' (.rpm package)' };
+const HOW = {
+  portable: 'This is a portable .exe: Plymentor’s releases come as an installer. Install it once — your games and settings stay — and the next updates come by themselves.',
+  installed: 'The installed Plymentor downloads only the parts of the new version that changed (usually a few MB).',
+  appimage: 'The AppImage downloads only the parts of the new version that changed (usually a few MB).',
+  deb: 'The new package is downloaded whole (about 80 MB); installing it asks for your password.',
+  rpm: 'The new package is downloaded whole (about 80 MB); installing it asks for your password.',
+};
 
 /** Settings → Updates. */
 export function UpdateSettings() {
@@ -139,7 +160,7 @@ export function UpdateSettings() {
   const when = c && new Date(c.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   return html`<div class="card">
     <h2>Updates</h2>
-    <p class="muted" style="margin-top:0">This is Plymentor ${u.version}${u.mode === 'portable' ? ' (portable)' : u.mode === 'installed' ? '' : ' (neither installed nor the portable .exe: it is not updated)'}. Plymentor looks for new versions on its <a href="https://github.com/zomBeeone/plymentor/releases" target="_blank" rel="noopener noreferrer">releases page</a> and asks you before it updates. It installs only updates signed by Studio Nox, Plymentor’s maker. Your games, analyses, settings, the coach’s notes and your game database stay as they are; before installing, Plymentor saves a backup of your games in the data folder (backups).</p>
+    <p class="muted" style="margin-top:0">This is Plymentor ${u.version}${KIND[u.mode] ?? (u.platform === 'linux' ? ' (neither the AppImage nor a .deb or .rpm package: it is not updated)' : ' (neither installed nor the portable .exe: it is not updated)')}. Plymentor looks for new versions on its <a href="https://github.com/zomBeeone/plymentor/releases" target="_blank" rel="noopener noreferrer">releases page</a> and asks you before it updates. It installs only updates signed by Studio Nox, Plymentor’s maker. Your games, analyses, settings, the coach’s notes and your game database stay as they are; before installing, Plymentor saves a backup of your games in the data folder (backups).</p>
     ${u.release && u.mode !== 'none'
       ? html`<div class=${cls('banner info update', 'in-card')}><${UpdateNow} u=${u} busy=${busy} setBusy=${setBusy} /></div>`
       : u.state === 'checking'
@@ -149,8 +170,6 @@ export function UpdateSettings() {
       <button class="btn" disabled=${u.state === 'checking' || u.state === 'downloading' || u.state === 'installing'} onClick=${() => update('check').catch(fail)}>Check for updates</button>
       <label class="check"><input type="checkbox" checked=${u.auto} onChange=${e => update('auto', { on: e.currentTarget.checked }).catch(fail)} /> Look for updates when Plymentor starts</label>
     </div>
-    <small class="muted">${u.mode === 'portable'
-      ? 'This is a portable .exe: Plymentor’s releases come as an installer. Install it once — your games and settings stay — and the next updates come by themselves.'
-      : 'The installed Plymentor downloads only the parts of the new version that changed (usually a few MB).'}</small>
+    <small class="muted">${HOW[u.mode] || ''}</small>
   </div>`;
 }

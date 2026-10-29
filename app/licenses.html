@@ -66,6 +66,15 @@
         <tr><td>Pieces: fantasy</td><td>Maurizio Monge</td><td>MIT</td></tr>
       </table>
 
+      <h2>The Linux packages</h2>
+      <p>The AppImage and the .deb and .rpm packages of the Linux version are made with electron-builder (MIT; the
+        packages' install scripts and AppArmor profile come from it). The AppImage also carries:</p>
+      <table>
+        <tr><th>Part</th><th>Authors</th><th>Licence</th></tr>
+        <tr><td>The AppImage runtime (type2-runtime, release 20251108: it opens the AppImage when it starts), with musl libc, libfuse, squashfuse, zstd and zlib</td><td>the AppImage project; the musl, libfuse, squashfuse, zstd and zlib authors</td><td>MIT; musl: MIT; libfuse: LGPL-2.1; squashfuse: BSD-2-Clause; zstd: BSD-3-Clause; zlib: zlib (<a href="https://github.com/AppImage/type2-runtime" target="_blank">source</a>)</td></tr>
+        <tr><td>Libraries for systems that lack them (the AppImage's usr/lib): libappindicator3, libindicator3, libnotify, libgconf-2, libXss, libXtst</td><td>Canonical; the GNOME project; the X.Org authors</td><td>libappindicator3: LGPL-2.1 or LGPL-3.0; libindicator3: GPL-3.0; libnotify: LGPL-2.1-or-later; libgconf-2: LGPL-2.0-or-later; libXss, libXtst: MIT (X11)</td></tr>
+      </table>
+
       <h2>The Studio Nox name and logo</h2>
       <p>The Studio Nox name and logo are trademarks of Studio Nox and are not licensed under the AGPL (as its section 7
         allows). A version you change and pass on should leave them out — they are only in <code>branding/</code> of the

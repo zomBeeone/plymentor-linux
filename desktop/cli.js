@@ -2,11 +2,14 @@
 // prepares the session workspace (standing instructions + the plymentor MCP server) and builds the launch command.
 // They run with the student's own login (subscription), exactly as when started in a terminal.
 //
-// Each one is installed with its vendor's own installer (a PowerShell script on Windows that downloads the program and
-// checks its checksum), so the app needs no Node.js or npm. A copy that is a JavaScript file (an older npm install)
-// is only used when a Node.js is on this computer: inside a terminal it cannot run on the app's own runtime (Electron
-// as Node.js is a windowed program on Windows and gets no console). The coach's MCP server does run on the app's
-// runtime: the CLIs talk to it over pipes.
+// Each one is installed with its vendor's own installer (a PowerShell script on Windows, a shell script on Linux, that
+// downloads the program and checks its checksum), so the app needs no Node.js or npm. A copy that is a JavaScript file
+// (an npm install) is only used when a Node.js is on this computer: inside a terminal it cannot run on the app's own
+// runtime (Electron as Node.js is a windowed program on Windows and gets no console). The coach's MCP server does run
+// on the app's runtime: the CLIs talk to it over pipes.
+//
+// On Linux, a program started from the desktop's menu gets the session's PATH, not the one the student's shell sets up
+// (nvm, npm's global folder…): the app asks the login shell for its PATH once (loginShellPath) and looks there too.
 import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, realpathSync } from 'node:fs';
 import { join, dirname, extname, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
@@ -19,6 +22,8 @@ const WIN = process.platform === 'win32';
 const MCP_NAME = 'plymentor';
 // Inside Electron, process.execPath is the app itself: it runs a JavaScript file as Node.js with this variable.
 const NODE_ENV = process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {};
+// The vendors' shell installers are fetched with curl, or wget where curl is missing (Ubuntu's desktop has only wget).
+const FETCH = 'if command -v curl >/dev/null 2>&1; then curl -fsSL "$1"; elif command -v wget >/dev/null 2>&1; then wget -qO- "$1"; else echo "The installer needs curl or wget." >&2; return 127; fi';
 
 // `installer`: the vendor's own installer (the CLI then updates itself or with `update`). `npm`: the package, to find
 // copies installed with npm. `env`: an environment variable that points to the program (unusual installations, tests).
@@ -110,9 +115,9 @@ function knownLocations(id) {
   const local = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
   const out = [];
   if (id === 'claude-code') {
-    out.push(join(home, '.local', 'bin', WIN ? 'claude.exe' : 'claude')); // native installer
+    out.push(join(home, '.local', 'bin', WIN ? 'claude.exe' : 'claude')); // native installer (Windows and Linux)
     // the Claude Code extension for VS Code (and forks) ships the same CLI
-    for (const editor of ['.vscode', '.vscode-insiders', '.cursor', '.windsurf']) {
+    for (const editor of ['.vscode', '.vscode-insiders', '.cursor', '.windsurf', '.vscode-oss']) {
       const dir = join(home, editor, 'extensions');
       try {
         for (const ext of readdirSync(dir).filter(n => n.startsWith('anthropic.claude-code-')).sort(newestFirst))
@@ -137,11 +142,79 @@ function knownLocations(id) {
 }
 
 // (only absolute folders: a relative entry such as "." would mean whatever folder the app happens to run in)
-const pathDirs = () =>
-  (process.env.PATH || '')
+const splitPath = value =>
+  String(value || '')
     .split(WIN ? ';' : ':')
     .map(d => d.trim().replace(/^"(.*)"$/, '$1'))
     .filter(d => d && isAbsolute(d));
+
+let loginDirs = []; // Linux: the folders of the login shell's PATH (loginShellPath)
+
+/**
+ * Linux: where programs installed for this user usually are, after the PATH — the login shell's PATH, the folder the
+ * vendors' installers use, npm's usual global folders, nvm's Node.js versions (newest first). (The system's own
+ * folders are on every PATH.)
+ */
+function linuxDirs() {
+  const home = homedir();
+  const out = [...loginDirs, join(home, '.local', 'bin'), join(home, '.npm-global', 'bin'), join(home, '.volta', 'bin'), join(home, '.bun', 'bin')];
+  try {
+    const nvm = join(process.env.NVM_DIR || join(home, '.nvm'), 'versions', 'node');
+    for (const v of readdirSync(nvm).sort(newestFirst)) out.push(join(nvm, v, 'bin'));
+  } catch {
+    /* no nvm */
+  }
+  return out;
+}
+
+const pathDirs = () => [...new Set([...splitPath(process.env.PATH), ...(WIN ? [] : linuxDirs())])];
+
+/**
+ * Linux: asks the student's login shell for its PATH (once; at most 6 s), so that programs set up in .profile or .bashrc
+ * — nvm, npm's global folder — are found when Plymentor was started from the desktop's menu. Resolves when known.
+ */
+export function loginShellPath({ timeout = 6000 } = {}) {
+  if (WIN) return Promise.resolve([]);
+  loginShellPath.promise ||= new Promise(resolve => {
+    loginShellPath.started = true;
+    const shell = process.env.SHELL && isAbsolute(process.env.SHELL) ? process.env.SHELL : '/bin/sh';
+    const mark = `__plymentor_${process.pid}__`;
+    let out = '';
+    let child;
+    const done = () => {
+      clearTimeout(timer);
+      const m = new RegExp(`${mark}(.*?)${mark}`, 's').exec(out);
+      loginDirs = m ? splitPath(m[1]) : [];
+      loginShellPath.done = true;
+      resolve(loginDirs);
+    };
+    const timer = setTimeout(() => {
+      try {
+        process.kill(-child.pid, 'SIGKILL'); // the shell and whatever its start-up files started
+      } catch {
+        /* gone */
+      }
+      done();
+    }, timeout);
+    try {
+      // interactive and login, like a terminal (nvm is set up in .bashrc); stdin closed, so nothing waits for typing
+      child = spawn(shell, ['-i', '-l', '-c', `printf '%s%s%s' '${mark}' "$PATH" '${mark}'`], {
+        env: { ...cliEnv(), PLYMENTOR_RESOLVING_ENVIRONMENT: '1' },
+        stdio: ['ignore', 'pipe', 'ignore'],
+        detached: true,
+      });
+      child.stdout.on('data', d => (out += d));
+      child.on('error', done);
+      child.on('close', done);
+    } catch {
+      done();
+    }
+  });
+  return loginShellPath.promise;
+}
+
+/** Whether a program missing now may still be found once the login shell has said its PATH (Linux, while it is asked). */
+export const loginShellPending = () => !WIN && !!loginShellPath.started && !loginShellPath.done;
 
 /**
  * A Node.js for CLIs that are JavaScript files: the one running this code when it is Node.js (tests), node on the PATH,
@@ -243,7 +316,8 @@ export async function cliStatus(id, { fresh = false } = {}) {
     const text = (r.out || r.err).split('\n').pop();
     login = r.code === 0 ? { ok: true, text: text || 'Signed in' } : { ok: false, text: 'Not signed in — Codex asks you to sign in with ChatGPT when the coach starts.' };
   } else if (id === 'gemini') {
-    // agy keeps its Google sign-in in the system keychain (Windows Credential Manager), which the app does not read.
+    // agy keeps its Google sign-in in the system keychain (Windows Credential Manager, the Secret Service on Linux),
+    // which the app does not read.
     login = process.env.GEMINI_API_KEY ? { ok: true, text: 'Using GEMINI_API_KEY' } : null;
   }
   const value = { ...base, version, login };
@@ -277,6 +351,12 @@ export async function signedIn(id) {
 // ---------------------------------------------------------------------------------------------
 // Installing (the vendor's own installer, or the CLI's own update command)
 
+/** Linux: the vendor's own one-liner (curl -fsSL <url> | <shell>), with wget standing in for a missing curl. */
+export function unixInstaller(line) {
+  const [, url, sh] = /^curl -fsSL (https?:\/\/[\w.:/-]+) \| (bash|sh)$/.exec(line);
+  return { file: '/bin/bash', args: ['-c', `set -o pipefail; fetch() { ${FETCH}; }; fetch '${url}' | ${sh}`] };
+}
+
 /** Installs or updates the CLI. onLine receives progress text. Resolves with cliStatus. */
 export function installCli(id, onLine) {
   const p = PROVIDERS[id];
@@ -296,10 +376,7 @@ export function installCli(id, onLine) {
       if (WIN) {
         file = 'powershell.exe';
         args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', p.installer.win];
-      } else {
-        file = 'bash';
-        args = ['-c', p.installer.unix];
-      }
+      } else ({ file, args } = unixInstaller(p.installer.unix));
       title = `${p.label} installer: ${WIN ? p.installer.win : p.installer.unix}`;
     } else return reject(new Error(`${p.label} has no installer.`));
     onLine(`> ${title}\n`);
@@ -321,13 +398,36 @@ export function installCli(id, onLine) {
 
 /** Environment for the CLIs: the user's own, minus variables that would change how they authenticate or behave. */
 export function cliEnv(provider) {
-  const env = { ...process.env };
+  const env = withoutAppImage({ ...process.env });
   for (const k of Object.keys(env))
     if (k === 'CLAUDECODE' || k.startsWith('CLAUDE_CODE_') || k.startsWith('PLYMENTOR_') || k.startsWith('CHESS_COACH_') || k === 'ELECTRON_RUN_AS_NODE' || k === 'ELECTRON_NO_ATTACH_CONSOLE') delete env[k];
   if (provider === 'claude-code') delete env.ANTHROPIC_API_KEY; // use the subscription login, never bill the API key
   delete env.NO_COLOR;
+  if (!WIN) {
+    // Electron keeps the desktop's own name here (and may change XDG_CURRENT_DESKTOP): xdg-open, which opens the
+    // sign-in page in the browser, needs the real one. The vendors' installers put the programs in ~/.local/bin.
+    if (env.ORIGINAL_XDG_CURRENT_DESKTOP) env.XDG_CURRENT_DESKTOP = env.ORIGINAL_XDG_CURRENT_DESKTOP;
+    delete env.ORIGINAL_XDG_CURRENT_DESKTOP;
+    env.PATH = [...new Set([...splitPath(env.PATH), ...loginDirs, join(homedir(), '.local', 'bin')])].join(':');
+  }
   env.TERM = 'xterm-256color';
   env.COLORTERM = 'truecolor';
+  return env;
+}
+
+// What a Linux AppImage's runtime and launcher add to the environment: the image's own folder at the front of these
+// lists, and their names. Programs started from Plymentor must not load libraries or programs from inside the image.
+const APPIMAGE_LISTS = ['PATH', 'LD_LIBRARY_PATH', 'XDG_DATA_DIRS', 'GSETTINGS_SCHEMA_DIR', 'PERLLIB', 'QT_PLUGIN_PATH', 'PYTHONPATH', 'GST_PLUGIN_SYSTEM_PATH', 'GST_PLUGIN_SYSTEM_PATH_1_0'];
+export function withoutAppImage(env) {
+  const dir = env.APPDIR;
+  if (WIN || !dir || !isAbsolute(dir)) return env;
+  for (const k of APPIMAGE_LISTS) {
+    if (env[k] === undefined) continue;
+    const kept = env[k].split(':').filter(d => d && d !== dir && !d.startsWith(`${dir}/`));
+    if (kept.length) env[k] = kept.join(':');
+    else delete env[k];
+  }
+  for (const k of ['APPDIR', 'APPIMAGE', 'ARGV0', 'OWD']) delete env[k];
   return env;
 }
 
@@ -360,8 +460,10 @@ export function launchCommand(id, { userId, port, token, instructions, model, mc
   const base = join(WORKSPACES, userId);
   const dir = join(base, p.workspace || id);
   mkdirSync(dir, { recursive: true });
-  // the MCP server is a script that the app itself runs as Node.js
-  const mcp = { command: process.execPath, args: [mcpScript], env: { PLYMENTOR_URL: `http://127.0.0.1:${port}`, PLYMENTOR_TOKEN: token, ...NODE_ENV } };
+  // the MCP server is a script that the app itself runs as Node.js (from inside a Linux AppImage, with the image's
+  // libraries, which the coach's own environment leaves out)
+  const appImageLibs = !WIN && process.env.APPDIR && process.env.LD_LIBRARY_PATH ? { LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH } : {};
+  const mcp = { command: process.execPath, args: [mcpScript], env: { PLYMENTOR_URL: `http://127.0.0.1:${port}`, PLYMENTOR_TOKEN: token, ...NODE_ENV, ...appImageLibs } };
   let args;
   let env = cliEnv(id);
   if (id === 'claude-code') {

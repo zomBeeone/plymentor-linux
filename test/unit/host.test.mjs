@@ -5,7 +5,7 @@
 // talks to the real MCP server (desktop/mcp.js).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { request } from 'node:http';
@@ -290,15 +290,19 @@ test('store: settings and notes per profile, ids checked', () => {
   assert.equal(store.normalizeSettings({ provider: 'gemini', models: { gemini: 'Gemini 3.5 Flash' } }).models.gemini, '', 'spaces are not allowed in model names');
 });
 
+const WIN = process.platform === 'win32';
+
 test('the coach programs are found where the official installers put them', () => {
-  const KEYS = ['PATH', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'ProgramFiles', 'PLYMENTOR_CLAUDE_PATH'];
+  const KEYS = ['PATH', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME', 'NVM_DIR', 'ProgramFiles', 'PLYMENTOR_CLAUDE_PATH'];
   const saved = Object.fromEntries(KEYS.map(k => [k, process.env[k]]));
   const fake = mkdtempSync(join(tmpdir(), 'cc-find-'));
   try {
     process.env.PATH = '';
     process.env.LOCALAPPDATA = join(fake, 'local');
     process.env.APPDATA = join(fake, 'roaming');
-    process.env.USERPROFILE = join(fake, 'home');
+    process.env.USERPROFILE = join(fake, 'home'); // (the home folder on Windows; HOME on Linux)
+    process.env.HOME = join(fake, 'home');
+    process.env.NVM_DIR = join(fake, 'home', '.nvm');
     process.env.ProgramFiles = join(fake, 'programs');
     delete process.env.PLYMENTOR_CLAUDE_PATH;
     for (const id of ['claude-code', 'codex', 'gemini']) assert.equal(cli.findCli(id), null, `${id}: nothing installed`);
@@ -307,8 +311,9 @@ test('the coach programs are found where the official installers put them', () =
       writeFileSync(join(...parts), '');
       return join(...parts);
     };
+    const exe = name => (WIN ? `${name}.exe` : name);
     // a PATH entry that is not a full path ("." or "bin") is not searched: it would be whatever folder the app runs in
-    const onPath = place(fake, 'onpath', 'claude.exe');
+    const onPath = place(fake, 'onpath', exe('claude'));
     const rel = relative(process.cwd(), dirname(onPath));
     if (!isAbsolute(rel)) {
       process.env.PATH = rel;
@@ -318,12 +323,27 @@ test('the coach programs are found where the official installers put them', () =
     assert.equal(cli.findCli('claude-code')?.source, 'path', 'a full one is');
     process.env.PATH = '';
     rmSync(onPath);
-    const claude = place(fake, 'home', '.local', 'bin', 'claude.exe');
-    const codex = place(fake, 'local', 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe');
-    const agy = place(fake, 'local', 'agy', 'bin', 'agy.exe');
-    assert.deepEqual(cli.findCli('claude-code'), { kind: 'exe', file: claude, source: 'known' });
-    assert.deepEqual(cli.findCli('codex'), { kind: 'exe', file: codex, source: 'known' });
-    assert.deepEqual(cli.findCli('gemini'), { kind: 'exe', file: agy, source: 'known' });
+    // Windows: the native installers' folders; Linux: all three vendors' shell installers use ~/.local/bin
+    const claude = place(fake, 'home', '.local', 'bin', exe('claude'));
+    const codex = WIN ? place(fake, 'local', 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe') : place(fake, 'home', '.local', 'bin', 'codex');
+    const agy = WIN ? place(fake, 'local', 'agy', 'bin', 'agy.exe') : place(fake, 'home', '.local', 'bin', 'agy');
+    // (on Linux ~/.local/bin is searched like the PATH: a menu-started app's PATH may not have it)
+    const where = WIN ? 'known' : 'path';
+    assert.deepEqual(cli.findCli('claude-code'), { kind: 'exe', file: claude, source: where });
+    assert.deepEqual(cli.findCli('codex'), { kind: 'exe', file: codex, source: where });
+    assert.deepEqual(cli.findCli('gemini'), { kind: 'exe', file: agy, source: where });
+    if (!WIN) {
+      // an npm install under nvm (in the PATH of the student's shell, not the desktop's): a link to the package's
+      // script, which runs on Node.js
+      rmSync(claude);
+      const pkg = join(fake, 'home', '.nvm', 'versions', 'node', 'v24.1.0', 'lib', 'node_modules', '@anthropic-ai', 'claude-code');
+      place(pkg, 'cli.js');
+      const bin = join(fake, 'home', '.nvm', 'versions', 'node', 'v24.1.0', 'bin');
+      mkdirSync(bin, { recursive: true });
+      symlinkSync(join(pkg, 'cli.js'), join(bin, 'claude'));
+      assert.deepEqual(cli.findCli('claude-code'), { kind: 'node', file: join(pkg, 'cli.js'), source: 'path' });
+      rmSync(join(bin, 'claude'));
+    }
     // an npm copy that Chess Coach 1.x installed (in its old folder) is the last choice, and runs on Node.js
     const pkg = join(home, 'cli', 'node_modules', '@openai', 'codex');
     mkdirSync(join(pkg, 'bin'), { recursive: true });
@@ -347,6 +367,53 @@ test('the installers are the vendors’ official ones', () => {
   assert.equal(cli.PROVIDERS.codex.installer.win, 'irm https://chatgpt.com/codex/install.ps1 | iex');
   assert.equal(cli.PROVIDERS.codex.installerEnv.CODEX_NON_INTERACTIVE, '1');
   assert.equal(cli.PROVIDERS.gemini.installer.win, 'irm https://antigravity.google/cli/install.ps1 | iex');
+  assert.equal(cli.PROVIDERS['claude-code'].installer.unix, 'curl -fsSL https://claude.ai/install.sh | bash');
+  assert.equal(cli.PROVIDERS.codex.installer.unix, 'curl -fsSL https://chatgpt.com/codex/install.sh | sh');
+  assert.equal(cli.PROVIDERS.gemini.installer.unix, 'curl -fsSL https://antigravity.google/cli/install.sh | bash');
+});
+
+test('Linux: the installer is fetched with curl, or wget when there is no curl, and stops when that fails', { skip: WIN }, async () => {
+  // a stand-in for the vendor's site on 127.0.0.1, and folders that have only sh and a curl, only sh and a wget, or
+  // only sh (the stand-ins for curl and wget fetch with this Node.js)
+  const { createServer } = await import('node:http');
+  const { chmodSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  const server = createServer((q, r) => {
+    if (q.url === '/install.sh') return r.end('echo installed-by-the-script');
+    r.statusCode = 404;
+    r.end();
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const fake = mkdtempSync(join(tmpdir(), 'cc-fetch-'));
+  const get = `exec ${JSON.stringify(process.execPath)} -e 'fetch(process.argv[1]).then(async r => { if (!r.ok) process.exit(22); process.stdout.write(await r.text()); })'`;
+  const folder = (name, tools) => {
+    const dir = join(fake, name);
+    mkdirSync(dir, { recursive: true });
+    symlinkSync('/bin/sh', join(dir, 'sh'));
+    for (const [tool, body] of Object.entries(tools)) {
+      writeFileSync(join(dir, tool), `#!/bin/sh\n${body}\n`);
+      chmodSync(join(dir, tool), 0o755);
+    }
+    return dir;
+  };
+  const dirs = { curl: folder('curl', { curl: `${get} "$2"` }), wget: folder('wget', { wget: `${get} "$2"` }), neither: folder('neither', {}) }; // curl -fsSL <url>, wget -qO- <url>
+  const run = (dir, path) => {
+    const { file, args } = cli.unixInstaller(`curl -fsSL ${url}${path} | sh`);
+    const r = spawnSync(file, args, { env: { PATH: dir }, encoding: 'utf8' });
+    return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  };
+  try {
+    assert.deepEqual(run(dirs.curl, '/install.sh'), { code: 0, out: 'installed-by-the-script', err: '' });
+    assert.deepEqual(run(dirs.wget, '/install.sh'), { code: 0, out: 'installed-by-the-script', err: '' });
+    assert.notEqual(run(dirs.curl, '/missing.sh').code, 0, 'a failed download stops the installation');
+    const none = run(dirs.neither, '/install.sh');
+    assert.deepEqual([none.code, none.err], [127, 'The installer needs curl or wget.']);
+    assert.throws(() => cli.unixInstaller("curl -fsSL https://x.example/a';b | sh"), 'only plain addresses');
+  } finally {
+    server.close();
+    rmSync(fake, { recursive: true, force: true });
+  }
 });
 
 test('each coach starts with the plymentor MCP server and only its tools', () => {
@@ -413,5 +480,37 @@ test('the coach programs get a clean environment', () => {
     delete process.env.CHESS_COACH_SECRET_THING;
     delete process.env.CLAUDE_CODE_ENTRYPOINT;
     delete process.env.ELECTRON_RUN_AS_NODE;
+  }
+});
+
+test('Linux: programs started from the AppImage get nothing of the image, and the real desktop name', { skip: WIN }, () => {
+  const mount = '/tmp/.mount_PlymenAbC123';
+  const env = cli.withoutAppImage({
+    APPDIR: mount,
+    APPIMAGE: '/home/s/Apps/Plymentor-1.0.1-x86_64.AppImage',
+    ARGV0: 'Plymentor',
+    OWD: '/home/s',
+    PATH: `${mount}:${mount}/usr/sbin:/usr/local/bin:/usr/bin`,
+    LD_LIBRARY_PATH: `${mount}/usr/lib`,
+    XDG_DATA_DIRS: `${mount}/usr/share/:/usr/local/share:/usr/share`,
+    HOME: '/home/s',
+  });
+  assert.deepEqual(env, { PATH: '/usr/local/bin:/usr/bin', XDG_DATA_DIRS: '/usr/local/share:/usr/share', HOME: '/home/s' });
+  assert.deepEqual(cli.withoutAppImage({ PATH: '/usr/bin', LD_LIBRARY_PATH: '/opt/x/lib' }), { PATH: '/usr/bin', LD_LIBRARY_PATH: '/opt/x/lib' }, 'not started from an AppImage: as it is');
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, { APPDIR: mount, LD_LIBRARY_PATH: `${mount}/usr/lib`, XDG_CURRENT_DESKTOP: 'Unity', ORIGINAL_XDG_CURRENT_DESKTOP: 'ubuntu:GNOME', PLYMENTOR_CODEX_PATH: join(ROOT, 'test', 'e2e', 'fake-cli.mjs') });
+    const e = cli.cliEnv('claude-code');
+    assert.equal(e.LD_LIBRARY_PATH, undefined);
+    assert.equal(e.XDG_CURRENT_DESKTOP, 'ubuntu:GNOME', 'xdg-open opens the browser of the real desktop');
+    assert.equal(e.ORIGINAL_XDG_CURRENT_DESKTOP, undefined);
+    assert.ok(e.PATH.split(':').includes(join(process.env.HOME, '.local', 'bin')), 'the vendors’ installers’ folder');
+    // the MCP server is the app's own program: from an AppImage, with the image's libraries
+    const cmd = cli.launchCommand('codex', { userId: '33333333-2222-4333-8444-555555555555', port: 1, token: 'b'.repeat(48), instructions: '#', model: '', mcpScript: MCP_SCRIPT });
+    assert.match(cmd.args.join(' '), new RegExp(`mcp_servers\\.plymentor\\.env\\.LD_LIBRARY_PATH="${mount}/usr/lib"`));
+    assert.equal(cmd.env.LD_LIBRARY_PATH, undefined, 'the coach program itself gets none');
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
   }
 });

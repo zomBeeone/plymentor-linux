@@ -14,19 +14,28 @@
 //             .exe instead (the old one stays where it is).
 //   after     the new version says so once, and removes the installer it was installed with once that has quit (it is
 //             still finishing as it starts the app).
+// On Linux (latest-linux.yml, signed the same way): the AppImage downloads only the changed parts of the new AppImage
+// (from the blockmap inside each), and as the app quits the new one takes the old one's place (next to it, under its new
+// name) and starts; a .deb or .rpm package is downloaded whole and installed as the app quits by the package's own
+// helper (install-update, owned by root in /opt/Plymentor), through pkexec — the system asks for the student's password
+// —, which checks the package's SHA-512 again as root before installing it; then Plymentor starts again.
 // Nothing is sent but the requests for those files (no account, no token, no identifier). Test hooks, only with
 // PLYMENTOR_UPDATE_URL on 127.0.0.1 or localhost (a stand-in for GitHub): PLYMENTOR_UPDATE_KEY (the public key to trust
-// instead), PLYMENTOR_UPDATE_MODE (installed | portable); downloads then stay in the data folder, and the installer or
-// the new .exe is not started: the command is written to update-test-install.json.
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+// instead), PLYMENTOR_UPDATE_MODE (installed | portable | appimage | deb | rpm); downloads then stay in the data folder,
+// and the installer or the new program is not started: the command is written to update-test-install.json.
+import { spawn, spawnSync } from 'node:child_process';
+import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import runtime from 'builder-util-runtime';
 import nsis from 'electron-updater/out/NsisUpdater.js';
+import appImage from 'electron-updater/out/AppImageUpdater.js';
+import debian from 'electron-updater/out/DebUpdater.js';
+import redhat from 'electron-updater/out/RpmUpdater.js';
 import { checkFile, isNewer, readRelease } from './update-manifest.js';
 import { RELEASE_KEYS } from './update-key.js';
+import { withoutAppImage } from './cli.js';
 
 const { CancellationToken } = runtime;
 const OWNER = 'zomBeeone';
@@ -38,6 +47,26 @@ const KEEP_BACKUPS = 3;
 const BACKUP_FRESH = 30 * 60_000;
 const DROP_RETRIES = 10; // the installer that just ran: tried again 1, 2… 10 s later (about a minute in all)
 const SQLITE_HEADER = 'SQLite format 3\0';
+const MODES = { win32: ['installed', 'portable'], linux: ['appimage', 'deb', 'rpm'] };
+const LINUX_FILE = { appimage: 'appimage', deb: 'deb', rpm: 'rpm' }; // the release file each Linux mode installs
+const PKEXEC = '/usr/bin/pkexec';
+const HELPER = 'install-update'; // in the packaged app's resources (package.json build.linux.extraResources)
+
+/**
+ * How this Linux copy came: 'appimage' (started from an AppImage), 'deb' or 'rpm' (installed by the system's package
+ * manager — dpkg's own list of the package, or rpm's database, says so), else 'none' (an unpacked build).
+ */
+export function linuxMode({ isPackaged, env = process.env, dpkgDir = '/var/lib/dpkg/info', rpmQuery = () => spawnSync('rpm', ['-q', '--quiet', 'plymentor'], { stdio: 'ignore', timeout: 5000 }).status === 0 }) {
+  if (!isPackaged) return 'none';
+  if (env.APPIMAGE && isAbsolute(env.APPIMAGE) && existsSync(env.APPIMAGE)) return 'appimage';
+  if (['plymentor.list', 'plymentor:amd64.list'].some(f => existsSync(join(dpkgDir, f)))) return 'deb';
+  try {
+    if (rpmQuery()) return 'rpm';
+  } catch {
+    /* no rpm here */
+  }
+  return 'none';
+}
 
 /** The stand-in for GitHub of a test (PLYMENTOR_UPDATE_URL on this computer), or null. */
 export function testSource(env = process.env) {
@@ -51,8 +80,12 @@ export function testSource(env = process.env) {
   return null;
 }
 
-/** electron-updater for Plymentor's releases: it checks and downloads; installing is the Updates' job. */
-export function githubUpdater({ source, cacheBase, log, verifyFile }) {
+/**
+ * electron-updater for Plymentor's releases: it checks and downloads; installing is the Updates' job. mode: the copy's
+ * (installed or portable on Windows: NSIS's updater; on Linux the AppImage's, the .deb's or the .rpm's — each finds its
+ * own file in latest-linux.yml).
+ */
+export function githubUpdater({ source, cacheBase, log, verifyFile, mode }) {
   const feed = source ? { provider: 'github', owner: OWNER, repo: REPO, host: source.host, protocol: source.protocol.slice(0, -1) } : { provider: 'github', owner: OWNER, repo: REPO };
   class SignedUpdater extends nsis.NsisUpdater {
     // electron-updater asks this of every installer it downloads, where it would check Windows' code signature
@@ -66,7 +99,8 @@ export function githubUpdater({ source, cacheBase, log, verifyFile }) {
       }
     }
   }
-  const u = new SignedUpdater(feed);
+  const Linux = { appimage: appImage.AppImageUpdater, deb: debian.DebUpdater, rpm: redhat.RpmUpdater }[mode];
+  const u = Linux ? new Linux(feed) : new SignedUpdater(feed);
   u.logger = { info: m => log(`[updates] ${m}`), warn: m => log(`[updates] warning: ${m}`), error: m => log(`[updates] error: ${m}`) };
   u.autoDownload = false; // only when the student says so
   u.autoInstallOnAppQuit = false; // Updates.install runs the installer
@@ -90,15 +124,21 @@ export class Updates {
    * quit() closes the app; showItem(file); openExternal(url); downloadsDir(); createUpdater(options) (tests pass a
    * stand-in for githubUpdater); env (process.env).
    */
-  constructor({ home, version, isPackaged, execPath, log, onStatus, quit, showItem, openExternal, downloadsDir, createUpdater = githubUpdater, env = process.env }) {
-    Object.assign(this, { home, version, log, onStatus, quit, showItem, openExternal, downloadsDir, createUpdater, env });
+  constructor({ home, version, isPackaged, execPath, log, onStatus, quit, showItem, openExternal, downloadsDir, createUpdater = githubUpdater, env = process.env, platform = process.platform, detectLinux = linuxMode }) {
+    Object.assign(this, { home, version, execPath, log, onStatus, quit, showItem, openExternal, downloadsDir, createUpdater, env, platform });
+    this.linux = platform === 'linux';
     this.source = testSource(env);
     if (env.PLYMENTOR_UPDATE_URL && !this.source) log('PLYMENTOR_UPDATE_URL is not on this computer: ignored');
     this.keys = this.source && env.PLYMENTOR_UPDATE_KEY ? [env.PLYMENTOR_UPDATE_KEY] : RELEASE_KEYS;
-    const forced = this.source && ['installed', 'portable'].includes(env.PLYMENTOR_UPDATE_MODE) ? env.PLYMENTOR_UPDATE_MODE : null;
-    // installed: by the installer (its uninstaller is next to the program); portable: the portable .exe
-    this.mode = forced || (env.PORTABLE_EXECUTABLE_FILE ? 'portable' : isPackaged && existsSync(join(dirname(execPath), 'Uninstall Plymentor.exe')) ? 'installed' : 'none');
-    this.cacheBase = this.source ? join(home, 'update-cache') : env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+    const forced = this.source && (MODES[platform] || []).includes(env.PLYMENTOR_UPDATE_MODE) ? env.PLYMENTOR_UPDATE_MODE : null;
+    // Windows — installed: by the installer (its uninstaller is next to the program); portable: the portable .exe.
+    // Linux: the AppImage, the .deb or the .rpm (linuxMode).
+    if (forced) this.mode = forced;
+    else if (this.linux) this.mode = detectLinux({ isPackaged, env });
+    else this.mode = env.PORTABLE_EXECUTABLE_FILE ? 'portable' : isPackaged && existsSync(join(dirname(execPath), 'Uninstall Plymentor.exe')) ? 'installed' : 'none';
+    // where electron-updater keeps its downloads (its own cache folder: %LOCALAPPDATA% on Windows, ~/.cache on Linux)
+    const cache = this.linux ? (env.XDG_CACHE_HOME && isAbsolute(env.XDG_CACHE_HOME) ? env.XDG_CACHE_HOME : join(homedir(), '.cache')) : env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+    this.cacheBase = this.source ? join(home, 'update-cache') : cache;
     this.state = 'idle'; // checking | available | downloading | ready | installing
     this.release = null; // the newest release, signed and newer than this version
     this.tag = null;
@@ -118,16 +158,36 @@ export class Updates {
     this.cleaning = null; // that removal, which a download waits for
   }
 
+  /** The release's file this copy installs (null when the release has none for it). */
+  fileOf(r = this.release) {
+    if (!r) return null;
+    if (this.linux) return r.files[LINUX_FILE[this.mode]] || null;
+    return (this.mode === 'portable' ? r.files.portable : r.files.setup) || null;
+  }
+
+  /** Can this copy install the release itself? (A .deb or .rpm needs pkexec, which asks for the password.) */
+  canInstall(r = this.release) {
+    if (!this.fileOf(r)) return false;
+    if (this.mode === 'deb' || this.mode === 'rpm') return !!this.source || (existsSync(PKEXEC) && existsSync(this.helper()));
+    return this.mode !== 'none';
+  }
+
+  /** The packages' update helper (resources/install-update next to the program, owned by root). */
+  helper() {
+    return join(dirname(this.execPath), 'resources', HELPER);
+  }
+
   status() {
     const r = this.release;
-    const portable = this.mode === 'portable' && r?.files.portable;
     return {
       mode: this.mode,
+      platform: this.platform,
       version: this.version,
       state: this.state,
       auto: this.prefs.auto,
-      // download: false when the release has nothing this copy can install itself (a portable .exe; its page has the installer)
-      release: r && { version: r.version, date: r.date, notes: r.notes, size: (portable || r.files.setup).size, download: this.mode === 'installed' || !!portable },
+      // download: false when the release has nothing this copy can install itself (a portable .exe, or a package
+      // without pkexec: the release's page has the installer or the package)
+      release: r && { version: r.version, date: r.date, notes: r.notes, size: (this.fileOf(r) || r.files.setup || r.files.appimage).size, download: this.canInstall(r) },
       progress: this.progress,
       file: this.file && this.mode === 'portable' ? this.file : null,
       error: this.error,
@@ -139,7 +199,7 @@ export class Updates {
 
   /** Starts the regular checks (when the student has them on); after an update, removes the installer it ran. */
   start() {
-    if (this.updatedFrom && this.mode === 'installed') this.cleaning ||= this.#dropInstaller();
+    if (this.updatedFrom && this.mode !== 'portable' && this.mode !== 'none') this.cleaning ||= this.#dropInstaller();
     this.#schedule();
   }
 
@@ -167,7 +227,7 @@ export class Updates {
   /** Looks for a newer release (manual: the student asked; a check already running answers them too). */
   async check({ manual }) {
     if (this.mode === 'none') {
-      this.checked = { at: Date.now(), manual, found: false, error: 'Updates work in the installed Plymentor and in the portable .exe.' };
+      this.checked = { at: Date.now(), manual, found: false, error: this.linux ? 'Updates work in the AppImage and in the .deb and .rpm packages.' : 'Updates work in the installed Plymentor and in the portable .exe.' };
       return this.#changed();
     }
     if (manual) this.dismissed = null;
@@ -192,7 +252,7 @@ export class Updates {
         this.release = null;
         done(false);
       } else {
-        const rel = readRelease(r.updateInfo, this.keys);
+        const rel = readRelease(r.updateInfo, this.keys, this.linux ? 'linux' : 'win32');
         if (!isNewer(rel.version, this.version)) throw new Error(`The newest release (${rel.version}) is not newer than this version.`);
         if (this.release?.version !== rel.version) this.file = null;
         this.release = rel;
@@ -201,8 +261,16 @@ export class Updates {
         this.log(`Plymentor ${rel.version} is available (signed)`);
       }
     } catch (e) {
-      this.log('the update check failed:', e);
-      done(false, reason(e));
+      // (Linux) the newest release may have only the Windows installer: no latest-linux.yml yet
+      const tag = this.linux && e?.code === 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND' ? /\/download\/v(\d+\.\d+\.\d+)\/latest-linux\.yml/.exec(String(e.message))?.[1] : null;
+      if (tag) {
+        this.log(`the newest release (${tag}) has no Linux version`);
+        this.release = null;
+        done(false, isNewer(tag, this.version) ? `Plymentor ${tag} is out, but its Linux version is not there yet.` : undefined);
+      } else {
+        this.log('the update check failed:', e);
+        done(false, reason(e));
+      }
     }
     this.state = this.release ? 'available' : 'idle';
     if (this.release) await this.#findDownloaded();
@@ -213,6 +281,8 @@ export class Updates {
   async download() {
     if (this.state !== 'available' || !this.release) throw new Error('There is no update to download.');
     if (this.mode === 'portable' && !this.release.files.portable) throw new Error('This release has only the installer: get it from the release’s page.');
+    if (this.linux && !this.canInstall())
+      throw new Error(this.fileOf() ? 'Installing the package needs pkexec, which is not on this computer: get the package from the release’s page.' : 'This release has no file for this copy of Plymentor: see the release’s page.');
     if (this.file) return this.status();
     this.state = 'downloading';
     this.progress = { transferred: 0, total: 0 };
@@ -221,7 +291,7 @@ export class Updates {
     this.#changed();
     try {
       await this.cleaning; // (the installer of the last update goes first: it is in the folder the download goes to)
-      this.file = this.mode === 'installed' ? await this.#downloadInstaller() : await this.#downloadPortable();
+      this.file = this.mode === 'portable' ? await this.#downloadPortable() : await this.#downloadInstaller();
       this.log(`Plymentor ${this.release.version} downloaded and checked: ${this.file}`);
     } catch (e) {
       if (!this.cancelToken.cancelled) {
@@ -271,9 +341,9 @@ export class Updates {
     if (this.state !== 'ready' || !this.file) throw new Error('No update is ready to install.');
     const b = this.backup;
     if (!b || b.version !== this.release.version || Date.now() - b.at > BACKUP_FRESH || !existsSync(b.file)) throw new Error('Plymentor backs up your games before it updates, and that has not happened.');
-    const installed = this.mode === 'installed';
+    const f = this.fileOf();
     try {
-      await checkFile(this.file, installed ? this.release.files.setup : this.release.files.portable);
+      await checkFile(this.file, f);
     } catch (e) {
       this.file = null;
       this.state = 'available';
@@ -281,9 +351,17 @@ export class Updates {
       this.#changed();
       throw e;
     }
-    this.pending = installed
-      ? { file: this.file, args: ['--updated', '/S', '--force-run'], cwd: dirname(this.file) }
-      : { file: this.file, args: [`--replacing=${process.pid}`], cwd: dirname(this.file) };
+    const cwd = dirname(this.file);
+    const replacing = `--replacing=${process.pid}`;
+    if (this.mode === 'installed') this.pending = { file: this.file, args: ['--updated', '/S', '--force-run'], cwd };
+    // the new AppImage takes the old one's place as the app quits (#placeAppImage), then starts
+    else if (this.mode === 'appimage') this.pending = { file: this.file, appImage: this.env.APPIMAGE, args: [replacing], cwd };
+    else if (this.mode === 'deb' || this.mode === 'rpm') {
+      // pkexec runs the package's helper as root (the system asks for the password); Plymentor starts again either way
+      const sha512 = Buffer.from(f.sha512, 'base64').toString('hex');
+      const script = `${PKEXEC} /bin/sh "$1" "$2" "$3" "$4"; exec "$5" "$6"`;
+      this.pending = { file: '/bin/sh', args: ['-c', script, 'plymentor-update', this.helper(), this.file, sha512, this.mode, this.execPath, replacing], cwd };
+    } else this.pending = { file: this.file, args: [replacing], cwd };
     this.state = 'installing';
     this.log(`installing Plymentor ${this.release.version} as the app quits: ${this.file}`);
     this.#changed();
@@ -292,20 +370,55 @@ export class Updates {
     return this.status();
   }
 
-  /** Runs the installer (or the new portable .exe) as the app quits, once. */
+  /** Runs the installer (or the new portable .exe, the new AppImage, a package's installation) as the app quits, once. */
   runPending() {
     const p = this.pending;
     if (!p) return;
     this.pending = null;
     if (this.source) {
-      writeFileSync(join(this.home, 'update-test-install.json'), JSON.stringify({ ...p, version: this.release?.version, mode: this.mode }, null, 2));
+      const target = p.appImage ? this.#appImageTarget(p) : undefined;
+      writeFileSync(join(this.home, 'update-test-install.json'), JSON.stringify({ ...p, target, version: this.release?.version, mode: this.mode }, null, 2));
       return;
     }
     try {
-      spawn(p.file, p.args, { cwd: p.cwd, detached: true, stdio: 'ignore' }).unref();
+      const file = p.appImage ? this.#placeAppImage(p) : p.file;
+      // (a new AppImage must not inherit the old one's mount and libraries)
+      spawn(file, p.args, { cwd: p.cwd, detached: true, stdio: 'ignore', env: this.linux ? withoutAppImage({ ...process.env }) : process.env }).unref();
     } catch (e) {
       this.log('the update could not be started:', e);
     }
+  }
+
+  /**
+   * Where the new AppImage goes: next to the old one — under its own name, which has the new version, unless the
+   * student gave the old one a name without a version —, or in Downloads when that folder is not the student's.
+   */
+  #appImageTarget({ file, appImage }) {
+    const dir = dirname(appImage);
+    try {
+      accessSync(dir, constants.W_OK);
+    } catch {
+      return { file: join(this.downloadsDir(), basename(file)), replaces: null };
+    }
+    const named = /\d+\.\d+\.\d+/.test(basename(appImage));
+    return { file: join(dir, named ? basename(file) : basename(appImage)), replaces: appImage };
+  }
+
+  /** Puts the downloaded AppImage in place (the old one goes); returns where it is. */
+  #placeAppImage(p) {
+    const { file, replaces } = this.#appImageTarget(p);
+    mkdirSync(dirname(file), { recursive: true }); // (Downloads may not be there yet)
+    try {
+      renameSync(p.file, file);
+    } catch (e) {
+      if (e.code !== 'EXDEV') throw e;
+      copyFileSync(p.file, file); // (the cache is on another drive)
+      rmSync(p.file, { force: true });
+    }
+    chmodSync(file, 0o755);
+    if (replaces && replaces !== file) rmSync(replaces, { force: true }); // (the running copy keeps its file open)
+    this.log(`the new AppImage: ${file}`);
+    return file;
   }
 
   showFile() {
@@ -323,7 +436,7 @@ export class Updates {
 
   #updater() {
     if (!this.updater) {
-      this.updater = this.createUpdater({ source: this.source, cacheBase: this.cacheBase, log: this.log, verifyFile: f => checkFile(f, this.release.files.setup) });
+      this.updater = this.createUpdater({ source: this.source, cacheBase: this.cacheBase, log: this.log, mode: this.mode, verifyFile: f => checkFile(f, this.fileOf()) });
       let last = 0;
       this.updater.on('download-progress', p => {
         if (this.state !== 'downloading') return;
@@ -337,9 +450,10 @@ export class Updates {
     return this.updater;
   }
 
+  /** The installer, the AppImage or the package, through electron-updater (into its pending folder). */
   async #downloadInstaller() {
     const [file] = await this.#updater().downloadUpdate(this.cancelToken);
-    await checkFile(file, this.release.files.setup);
+    await checkFile(file, this.fileOf());
     return file;
   }
 
@@ -402,10 +516,9 @@ export class Updates {
 
   /** An update downloaded before (and still intact) is ready again. */
   async #findDownloaded() {
-    if (this.file || (this.mode === 'portable' && !this.release.files.portable)) return;
-    const installed = this.mode === 'installed';
-    const f = installed ? this.release.files.setup : this.release.files.portable;
-    const file = installed ? join(this.cacheBase, CACHE_NAME, 'pending', f.name) : join(this.#portableDir(), f.name);
+    const f = this.fileOf();
+    if (this.file || !f || !this.canInstall()) return;
+    const file = this.mode === 'portable' ? join(this.#portableDir(), f.name) : join(this.cacheBase, CACHE_NAME, 'pending', f.name);
     if (!existsSync(file)) return;
     try {
       await checkFile(file, f);

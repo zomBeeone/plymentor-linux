@@ -1,7 +1,7 @@
 // The signed description of a Plymentor release, which updates rely on (the app: updates.js; the release:
 // scripts/sign-release.mjs).
 //
-// Every release on GitHub has a latest.yml — the file electron-updater reads — with an extra entry
+// Every release on GitHub has a latest.yml — the file electron-updater reads on Windows — with an extra entry
 //   plymentor: { payload, signature }
 // payload is JSON text: the version, the release notes, and the name, size and SHA-512 of the installer (and of a
 // portable .exe, when a release has one — Plymentor's releases have only the installer). signature is its Ed25519
@@ -10,6 +10,9 @@
 // update only when the signature is right, its description matches latest.yml, and the downloaded file has the signed
 // size and SHA-512 — so neither someone who got into the GitHub account nor anyone on the way can make Plymentor
 // install anything else.
+//
+// A release with the Linux version has latest-linux.yml too (what electron-updater reads on Linux), signed the same
+// way: its payload says platform 'linux' and describes the AppImage and the .deb and .rpm packages.
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 
@@ -20,6 +23,11 @@ const SHA512_RE = /^[A-Za-z0-9+/]{86}==$/;
 
 export const setupName = version => `Plymentor-${version}-setup.exe`;
 export const portableName = version => `Plymentor-${version}-portable.exe`;
+// the Linux release's files (package.json build.appImage / deb / rpm artifactName)
+export const appImageName = version => `Plymentor-${version}-x86_64.AppImage`;
+export const debName = version => `plymentor_${version}_amd64.deb`;
+export const rpmName = version => `plymentor-${version}.x86_64.rpm`;
+export const LINUX_FILES = { appimage: appImageName, deb: debName, rpm: rpmName };
 
 /** Is version a newer than b? (x.y.z) */
 export function isNewer(a, b) {
@@ -52,14 +60,21 @@ export async function checkFile(file, expected) {
 
 /**
  * The signed entry for a release: { payload, signature }.
- * release: { version, date, notes, setup: { size, sha512 }, portable?: { size, sha512 } }; privateKey: PEM (PKCS #8).
+ * release: { version, date, notes, setup: { size, sha512 }, portable?: { size, sha512 } } — or, for latest-linux.yml,
+ * { platform: 'linux', version, date, notes, appimage, deb?, rpm? } (each { size, sha512 }); privateKey: PEM (PKCS #8).
  */
 export function signRelease(release, privateKey) {
   const { version, date, notes, setup, portable } = release;
-  const files = { setup: { name: setupName(version), size: setup.size, sha512: setup.sha512 } };
-  if (portable) files.portable = { name: portableName(version), size: portable.size, sha512: portable.sha512 };
-  const payload = JSON.stringify({ kind: RELEASE_KIND, format: FORMAT, app: 'Plymentor', version, date, notes, files });
-  readPayload(payload); // the same checks as the app's
+  const linux = release.platform === 'linux';
+  const files = {};
+  const describe = (id, name) => release[id] && (files[id] = { name: name(version), size: release[id].size, sha512: release[id].sha512 });
+  if (linux) for (const [id, name] of Object.entries(LINUX_FILES)) describe(id, name);
+  else {
+    files.setup = { name: setupName(version), size: setup.size, sha512: setup.sha512 };
+    if (portable) files.portable = { name: portableName(version), size: portable.size, sha512: portable.sha512 };
+  }
+  const payload = JSON.stringify({ kind: RELEASE_KIND, format: FORMAT, app: 'Plymentor', ...(linux ? { platform: 'linux' } : {}), version, date, notes, files });
+  readPayload(payload, linux ? 'linux' : 'win32'); // the same checks as the app's
   const key = createPrivateKey(privateKey);
   if (key.asymmetricKeyType !== 'ed25519') throw new Error('The release key must be an Ed25519 key.');
   return { payload, signature: sign(null, Buffer.from(payload, 'utf8'), key).toString('base64') };
@@ -75,7 +90,8 @@ function publicKey(spki) {
   return keyCache.get(spki);
 }
 
-function readPayload(payload) {
+/** The payload's checks; platform: the system whose release file it must describe ('win32' or 'linux'). */
+function readPayload(payload, platform) {
   let p;
   try {
     p = JSON.parse(payload);
@@ -83,6 +99,11 @@ function readPayload(payload) {
     throw new Error('The description of this update cannot be read.');
   }
   const file = (f, name) => f && f.name === name && Number.isSafeInteger(f.size) && f.size > 0 && SHA512_RE.test(f.sha512 || '');
+  const forLinux = () =>
+    p.platform === 'linux' &&
+    file(p.files?.appimage, appImageName(p.version)) &&
+    Object.keys(p.files).every(id => Object.hasOwn(LINUX_FILES, id) && file(p.files[id], LINUX_FILES[id](p.version)));
+  const forWindows = () => p.platform === undefined && file(p.files?.setup, setupName(p.version)) && (p.files.portable === undefined || file(p.files.portable, portableName(p.version)));
   const ok =
     p &&
     p.kind === RELEASE_KIND &&
@@ -91,28 +112,30 @@ function readPayload(payload) {
     VERSION_RE.test(p.version || '') &&
     typeof p.date === 'string' &&
     typeof p.notes === 'string' &&
-    file(p.files?.setup, setupName(p.version)) &&
-    (p.files.portable === undefined || file(p.files.portable, portableName(p.version)));
+    (platform === 'linux' ? forLinux() : forWindows());
   if (!ok) throw new Error('The description of this update is not one of a Plymentor release.');
   return p;
 }
 
 /**
- * The release electron-updater found (the parsed latest.yml), if it is signed with one of the keys (base64 SPKI) and
- * its latest.yml describes the signed installer: { version, date, notes, files: { setup, portable? } }. Throws otherwise.
+ * The release electron-updater found (the parsed latest.yml, or latest-linux.yml on Linux), if it is signed with one of
+ * the keys (base64 SPKI) and describes exactly the signed files: { version, date, notes, files: { setup, portable? } }
+ * — on Linux { …, platform: 'linux', files: { appimage, deb?, rpm? } }. Throws otherwise.
  */
-export function readRelease(info, keys) {
+export function readRelease(info, keys, platform = process.platform) {
   const signed = info?.plymentor;
   if (!signed || typeof signed.payload !== 'string' || typeof signed.signature !== 'string') throw new Error('This update is not signed by Studio Nox, so it is not installed.');
   if (signed.payload.length > 200_000) throw new Error('The description of this update is too long.');
   const signature = Buffer.from(signed.signature, 'base64');
   const data = Buffer.from(signed.payload, 'utf8');
   if (signature.length !== 64 || !keys.some(k => verify(null, data, publicKey(k), signature))) throw new Error('This update is not signed with Studio Nox’s key, so it is not installed.');
-  const p = readPayload(signed.payload);
-  // what electron-updater downloads (latest.yml's files) must be the signed installer
+  const linux = platform === 'linux';
+  const p = readPayload(signed.payload, linux ? 'linux' : 'win32');
+  // what electron-updater downloads (the files in latest.yml) must be the signed installer — on Linux, the signed files
   const files = Array.isArray(info.files) ? info.files : [];
-  const f = files[0];
-  if (info.version !== p.version || files.length !== 1 || !f || f.url !== p.files.setup.name || f.sha512 !== p.files.setup.sha512 || Number(f.size) !== p.files.setup.size)
+  const wanted = Object.values(p.files).filter(f => linux || f === p.files.setup);
+  const same = (f, w) => f && f.url === w.name && f.sha512 === w.sha512 && Number(f.size) === w.size;
+  if (info.version !== p.version || files.length !== wanted.length || !wanted.every(w => same(files.find(f => f?.url === w.name), w)))
     throw new Error('This update’s files do not match its signed description, so it is not installed.');
   return p;
 }

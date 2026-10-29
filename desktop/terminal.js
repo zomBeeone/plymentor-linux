@@ -7,7 +7,7 @@ import { release } from 'node:os';
 // (CommonJS packages: imported whole, so that the build bundles them into the app)
 import xtermHeadless from '@xterm/headless';
 import xtermSerialize from '@xterm/addon-serialize';
-import { PROVIDERS, isProvider, launchCommand, signedIn, windowsCommandLine } from './cli.js';
+import { PROVIDERS, isProvider, launchCommand, loginShellPath, loginShellPending, signedIn, windowsCommandLine } from './cli.js';
 import { readSettings } from './store.js';
 import { VOICE_NOTICE, DEFAULT_INITIAL_PROMPT, buildCliInstructions } from '../shared/prompts.js';
 import { stripHidden } from '../shared/untrusted.js';
@@ -52,6 +52,22 @@ const OFFER_START_AFTER = 12_000; // "Start training with …" when the coach ha
 /** On Windows the CLI runs in ConPTY, which redraws the screen itself on resize: terminals must not reflow. */
 export const WINDOWS_PTY = process.platform === 'win32' ? { backend: 'conpty', buildNumber: Number(release().split('.')[2]) || 0 } : undefined;
 
+/**
+ * Linux: ends a coach program and everything it started. The pseudo-terminal makes the program the leader of its own
+ * process group: the group is asked to end, and what is still there a moment later is killed.
+ */
+function killGroup(pid) {
+  const signal = sig => {
+    try {
+      process.kill(-pid, sig);
+      return true;
+    } catch {
+      return false; // gone
+    }
+  };
+  if (signal('SIGTERM')) setTimeout(() => signal('SIGKILL'), 1500).unref();
+}
+
 const clampSize = (n, lo, hi, dflt) => (Number.isFinite(n) && n > 0 ? Math.max(lo, Math.min(hi, Math.floor(n))) : dflt);
 // U+2028 / U+2029 (line and paragraph separators) count as line breaks too
 const SEPARATORS = new RegExp(`[${String.fromCharCode(0x2028, 0x2029)}]+`, 'g');
@@ -78,7 +94,7 @@ export class CoachSession {
     this.serializer = null;
     this.cols = 100;
     this.rows = 30;
-    this.state = 'idle'; // idle | running | exited | missing | error
+    this.state = 'idle'; // idle | looking (Linux: for the program, on the login shell's PATH) | running | exited | missing | error
     this.provider = null;
     this.message = '';
     this.busy = false;
@@ -216,6 +232,12 @@ export class CoachSession {
     } catch (e) {
       return this.setState('error', `Could not prepare ${PROVIDERS[provider].label}: ${e.message}`);
     }
+    if (!cmd && loginShellPending()) {
+      // (Linux) the program may be on the PATH of the student's shell, which the app is still asking for
+      const gen = this.generation;
+      loginShellPath().then(() => gen === this.generation && this.start({ request }));
+      return this.setState('looking', `Looking for ${PROVIDERS[provider].label}…`);
+    }
     if (!cmd) return this.setState('missing', `${PROVIDERS[provider].label} is not installed yet.`);
     const gen = ++this.generation;
     const mirror = new Terminal({ cols: this.cols, rows: this.rows, scrollback: SCROLLBACK, allowProposedApi: true, windowsPty: WINDOWS_PTY });
@@ -285,6 +307,7 @@ export class CoachSession {
     this.proc = null;
     if (proc) {
       if (process.platform === 'win32' && proc.pid) spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {});
+      else if (proc.pid) killGroup(proc.pid);
       try {
         proc.kill();
       } catch {

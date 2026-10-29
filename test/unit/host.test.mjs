@@ -377,7 +377,7 @@ test('Linux: the installer is fetched with curl, or wget when there is no curl, 
   // only sh (the stand-ins for curl and wget fetch with this Node.js)
   const { createServer } = await import('node:http');
   const { chmodSync } = await import('node:fs');
-  const { spawnSync } = await import('node:child_process');
+  const { spawn } = await import('node:child_process');
   const server = createServer((q, r) => {
     if (q.url === '/install.sh') return r.end('echo installed-by-the-script');
     r.statusCode = 404;
@@ -398,16 +398,23 @@ test('Linux: the installer is fetched with curl, or wget when there is no curl, 
     return dir;
   };
   const dirs = { curl: folder('curl', { curl: `${get} "$2"` }), wget: folder('wget', { wget: `${get} "$2"` }), neither: folder('neither', {}) }; // curl -fsSL <url>, wget -qO- <url>
-  const run = (dir, path) => {
-    const { file, args } = cli.unixInstaller(`curl -fsSL ${url}${path} | sh`);
-    const r = spawnSync(file, args, { env: { PATH: dir }, encoding: 'utf8' });
-    return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-  };
+  // (not spawnSync: the stand-in site is served by this process, which must keep running meanwhile)
+  const run = (dir, path) =>
+    new Promise((resolve, reject) => {
+      const { file, args } = cli.unixInstaller(`curl -fsSL ${url}${path} | sh`);
+      const child = spawn(file, args, { env: { PATH: dir } });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', d => (out += d));
+      child.stderr.on('data', d => (err += d));
+      child.on('error', reject);
+      child.on('close', code => resolve({ code, out: out.trim(), err: err.trim() }));
+    });
   try {
-    assert.deepEqual(run(dirs.curl, '/install.sh'), { code: 0, out: 'installed-by-the-script', err: '' });
-    assert.deepEqual(run(dirs.wget, '/install.sh'), { code: 0, out: 'installed-by-the-script', err: '' });
-    assert.notEqual(run(dirs.curl, '/missing.sh').code, 0, 'a failed download stops the installation');
-    const none = run(dirs.neither, '/install.sh');
+    assert.deepEqual(await run(dirs.curl, '/install.sh'), { code: 0, out: 'installed-by-the-script', err: '' });
+    assert.deepEqual(await run(dirs.wget, '/install.sh'), { code: 0, out: 'installed-by-the-script', err: '' });
+    assert.notEqual((await run(dirs.curl, '/missing.sh')).code, 0, 'a failed download stops the installation');
+    const none = await run(dirs.neither, '/install.sh');
     assert.deepEqual([none.code, none.err], [127, 'The installer needs curl or wget.']);
     assert.throws(() => cli.unixInstaller("curl -fsSL https://x.example/a';b | sh"), 'only plain addresses');
   } finally {

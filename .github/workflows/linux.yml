@@ -44,13 +44,16 @@ jobs:
           echo "STOCKFISH_PATH=$sf" >> "$GITHUB_ENV"
           echo "uci" | "$sf" | grep -m1 "id name"
 
+      # (each step after the dependencies runs even when one before it failed: every run says as much as it can)
       - name: Unit tests
         run: npm test
 
       - name: Build
+        if: ${{ !cancelled() }}
         run: npm run build
 
       - name: End to end, the app from build/ (tested as an AppImage)
+        if: ${{ !cancelled() }}
         run: |
           # the development Electron's sandbox helper, as the packages install it (Ubuntu 24.04 restricts user namespaces)
           sudo chown root:root node_modules/electron/dist/chrome-sandbox
@@ -58,9 +61,11 @@ jobs:
           xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
 
       - name: Packages (AppImage, .deb, .rpm)
+        if: ${{ !cancelled() }}
         run: npm run dist:linux
 
       - name: What the packages hold
+        if: ${{ !cancelled() }}
         run: |
           ls -l release
           cat release/latest-linux.yml
@@ -70,11 +75,13 @@ jobs:
           rpm -qpl release/plymentor-*.x86_64.rpm | grep -E 'install-update|pty\.node|plymentor\.desktop'
 
       - name: End to end, the AppImage
+        if: ${{ !cancelled() }}
         run: |
           image=$(ls release/Plymentor-*-x86_64.AppImage)
           E2E_EXE="$PWD/$image" xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
 
       - name: End to end, the .deb installed
+        if: ${{ !cancelled() }}
         run: |
           sudo apt-get install -y ./release/plymentor_*_amd64.deb
           ls -l /opt/Plymentor/chrome-sandbox /opt/Plymentor/resources/install-update /etc/apparmor.d/plymentor || true
@@ -92,6 +99,7 @@ jobs:
           if-no-files-found: ignore
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: plymentor-linux
           path: |
@@ -106,6 +114,7 @@ jobs:
     # app started: its window loads the app (in a container: without Chromium's sandbox, which containers do not allow)
     name: Install and start (${{ matrix.name }})
     needs: build
+    if: ${{ !cancelled() }} # (also when a test of the build job failed: its packages are there)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -146,13 +155,12 @@ jobs:
               echo "APP=$PWD/$(ls packages/Plymentor-*-x86_64.AppImage)" >> "$GITHUB_ENV"
               echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV" ;;
           esac
-          useradd -m student
 
       - name: Start
         run: |
           Xvfb :99 -screen 0 1600x1000x24 >/dev/null 2>&1 &
-          chmod -R a+rX packages
-          su student -s /bin/sh -c "cd /tmp && DISPLAY=:99 APPIMAGE_EXTRACT_AND_RUN=$APPIMAGE_EXTRACT_AND_RUN PLYMENTOR_HOME=/tmp/plymentor-home PLYMENTOR_CLAUDE_PATH=/nonexistent '$APP' --no-sandbox --remote-debugging-port=9222 > /tmp/app.log 2>&1 &"
+          # (as the container's root: Chromium then needs --no-sandbox, as it does in any container)
+          cd /tmp && DISPLAY=:99 PLYMENTOR_HOME=/tmp/plymentor-home PLYMENTOR_CLAUDE_PATH=/nonexistent "$APP" --no-sandbox --remote-debugging-port=9222 > /tmp/app.log 2>&1 &
           shows() { curl -fs http://127.0.0.1:9222/json/list 2>/dev/null | grep -q 'app://plymentor/index.html'; }
           for i in $(seq 1 90); do
             if shows; then echo "The window shows the app after $i s."; ok=1; break; fi

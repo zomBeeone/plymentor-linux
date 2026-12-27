@@ -1,6 +1,6 @@
 // Plymentor's updates, in the main process. Plymentor looks for a new version on its GitHub releases (when it starts,
 // every 12 hours, and when the student asks), shows it, and installs it only when the student says so:
-//   check     electron-updater reads latest.yml of the newest release (github.com/zomBeeone/plymentor). The release
+//   check     electron-updater reads latest.yml of the newest release (repository.js). The release
 //             must be signed with Studio Nox's key and newer than this version (update-manifest.js), or it is ignored.
 //   download  on "Update": the installed app gets the new installer — only the parts that changed, worked out from the
 //             blockmaps of the installer it was installed with and of the new one —, a portable .exe (built with
@@ -36,10 +36,9 @@ import redhat from 'electron-updater/out/RpmUpdater.js';
 import { checkFile, isNewer, readRelease } from './update-manifest.js';
 import { RELEASE_KEYS } from './update-key.js';
 import { withoutAppImage } from './cli.js';
+import { OWNER, repository } from './repository.js';
 
 const { CancellationToken } = runtime;
-const OWNER = 'zomBeeone';
-const REPO = 'plymentor';
 const CACHE_NAME = 'plymentor-updater'; // the installer keeps a copy of itself there, for the next differential download
 const FIRST_CHECK = 15_000;
 const EVERY = 12 * 3600_000;
@@ -85,8 +84,8 @@ export function testSource(env = process.env) {
  * (installed or portable on Windows: NSIS's updater; on Linux the AppImage's, the .deb's or the .rpm's — each finds its
  * own file in latest-linux.yml).
  */
-export function githubUpdater({ source, cacheBase, log, verifyFile, mode }) {
-  const feed = source ? { provider: 'github', owner: OWNER, repo: REPO, host: source.host, protocol: source.protocol.slice(0, -1) } : { provider: 'github', owner: OWNER, repo: REPO };
+export function githubUpdater({ source, cacheBase, log, verifyFile, mode, repo = repository() }) {
+  const feed = source ? { provider: 'github', owner: OWNER, repo, host: source.host, protocol: source.protocol.slice(0, -1) } : { provider: 'github', owner: OWNER, repo };
   class SignedUpdater extends nsis.NsisUpdater {
     // electron-updater asks this of every installer it downloads, where it would check Windows' code signature
     // (which needs a certificate): the file must be the installer of the signed release
@@ -127,6 +126,7 @@ export class Updates {
   constructor({ home, version, isPackaged, execPath, log, onStatus, quit, showItem, openExternal, downloadsDir, createUpdater = githubUpdater, env = process.env, platform = process.platform, detectLinux = linuxMode }) {
     Object.assign(this, { home, version, execPath, log, onStatus, quit, showItem, openExternal, downloadsDir, createUpdater, env, platform });
     this.linux = platform === 'linux';
+    this.repo = repository(platform); // (the Linux version's releases are in a repository of their own)
     this.source = testSource(env);
     if (env.PLYMENTOR_UPDATE_URL && !this.source) log('PLYMENTOR_UPDATE_URL is not on this computer: ignored');
     this.keys = this.source && env.PLYMENTOR_UPDATE_KEY ? [env.PLYMENTOR_UPDATE_KEY] : RELEASE_KEYS;
@@ -429,14 +429,14 @@ export class Updates {
   openPage() {
     if (!this.release) return;
     const base = this.source ? this.source.origin : 'https://github.com';
-    this.openExternal(`${base}/${OWNER}/${REPO}/releases/tag/${encodeURIComponent(this.tag)}`);
+    this.openExternal(`${base}/${OWNER}/${this.repo}/releases/tag/${encodeURIComponent(this.tag)}`);
   }
 
   // -------------------------------------------------------------------------------------------
 
   #updater() {
     if (!this.updater) {
-      this.updater = this.createUpdater({ source: this.source, cacheBase: this.cacheBase, log: this.log, mode: this.mode, verifyFile: f => checkFile(f, this.fileOf()) });
+      this.updater = this.createUpdater({ source: this.source, cacheBase: this.cacheBase, log: this.log, mode: this.mode, repo: this.repo, verifyFile: f => checkFile(f, this.fileOf()) });
       let last = 0;
       this.updater.on('download-progress', p => {
         if (this.state !== 'downloading') return;
@@ -464,7 +464,7 @@ export class Updates {
     const file = join(dir, f.name);
     const part = `${file}.download`;
     const base = this.source ? this.source.origin : 'https://github.com';
-    const url = new URL(`${base}/${OWNER}/${REPO}/releases/download/${encodeURIComponent(this.tag)}/${f.name}`);
+    const url = new URL(`${base}/${OWNER}/${this.repo}/releases/download/${encodeURIComponent(this.tag)}/${f.name}`);
     try {
       await this.#updater().httpExecutor.download(url, part, {
         sha512: f.sha512,

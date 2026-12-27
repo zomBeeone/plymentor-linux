@@ -3,12 +3,15 @@ import { html, useEffect, useRef, useState } from '../../vendor/preact.js';
 import { get, post, del } from '../api.js';
 import { setState, toast, useStore, coachReady } from '../store.js';
 import { BoardCtrl, useCtrl, useBoardKeys, useForce } from '../ctrl.js';
+import { holdable } from '../hold.js';
+import { useBoardSplits } from '../components/Split.js';
 import { Tree, placeCoachPosition } from '../tree.js';
 import { Board } from '../components/Board.js';
 import { MoveList } from '../components/MoveList.js';
 import { useCoachHandle } from '../components/coachHandle.js';
 import { CoachPanel } from '../components/CoachPanel.js';
 import { useCoachScreen } from '../coachTerm.js';
+import { marksHere, studentPlayed } from '../coachReading.js';
 import { posFromFen, playUci, repKey, tryPos, fenOf } from '../chess.js';
 import { cls, stored, store, formatTime } from '../util.js';
 import { moveSound, sound } from '../sound.js';
@@ -18,7 +21,21 @@ const ex = { list: null, current: null, fen: null, lastMove: null, feedback: nul
 const lctrl = new BoardCtrl();
 /** An exercise done (solved, or its solution shown) and not due again yet. */
 const isDone = e => (e.reps > 0 || e.lapses > 0) && !!e.due && e.due > Date.now();
-const lesson = { question: null, caption: null, shapes: null, started: false, topic: null };
+// (voiceMarks: what the coach draws as its voice talks, coachReading.js, with the tree it is for)
+const lesson = { question: null, caption: null, shapes: null, started: false, topic: null, voiceMarks: null };
+
+/** A move the coach's voice has said in a lesson (sound: with the move's sound), or where its text is: the board goes there. */
+function showLessonMove(node, withSound) {
+  if (node === lctrl.node) return;
+  lctrl.goto(node);
+  if (withSound && node.uci) moveSound(node);
+}
+
+/** What the coach draws on the lesson's board as its voice talks (arrows, pieces, squares), or null: none. */
+function drawLesson(marks) {
+  lesson.voiceMarks = marks && { ...marks, tree: lctrl.tree };
+  lctrl.emit();
+}
 
 const TOPICS = [
   'Rook endgames: the Lucena and Philidor positions',
@@ -66,6 +83,7 @@ export function Train({ route }) {
 // ---------------------------------------------------------------------------------------------
 
 function Exercises() {
+  const split = useBoardSplits('train');
   const s = useStore();
   const rerender = useForce();
   const coach = useCoachHandle();
@@ -122,6 +140,7 @@ function Exercises() {
     if (!cur || ex.solved) return;
     const r = playUci(ex.fen, uci);
     if (!r) return;
+    studentPlayed();
     ex.fen = r.fen;
     ex.lastMove = [r.uci.slice(0, 2), r.uci.slice(2, 4)];
     ex.lastSan = r.san;
@@ -206,8 +225,9 @@ function Exercises() {
   const total = ex.list?.length || 0;
   const due = (ex.list || []).filter(e => !e.due || e.due <= Date.now()).length;
 
-  return html`<div class="workspace two">
+  return html`<div class="workspace two" ref=${split.root}>
     <div class="board-col">
+      ${split.board}
       <div class="board-area">
         ${cur
           ? html`<${Board} fen=${ex.fen} orientation=${orientation} lastMove=${ex.lastMove} movable=${ex.solved ? false : orientation} onMove=${onMove} shapes=${ex.shapes} />`
@@ -279,6 +299,7 @@ function Exercises() {
 // ---------------------------------------------------------------------------------------------
 
 function Lessons({ route }) {
+  const split = useBoardSplits('train');
   useCtrl(lctrl);
   const s = useStore();
   const rerender = useForce();
@@ -321,6 +342,9 @@ function Lessons({ route }) {
       onUi(ev);
       return true;
     },
+    // the board the coach's voice plays the moves it says on (not while the student is asked to find a move there — its
+    // marks there too)
+    () => ({ tree: lctrl.tree, node: lctrl.node, show: showLessonMove, draw: drawLesson, moves: !(lesson.question && repKey(lesson.question.fen) === repKey(lctrl.node.fen)) }),
   );
 
   function startLesson(t) {
@@ -341,10 +365,11 @@ function Lessons({ route }) {
     const pos = tryPos(ev.fen);
     if (!pos) return;
     const fen = fenOf(pos);
-    const { tree, node: target } = placeCoachPosition(lctrl.tree, ev);
+    const { tree, node: target } = placeCoachPosition(lctrl.tree, ev, { current: lctrl.node });
     if (tree !== lctrl.tree) lctrl.setTree(tree);
     if (ev.line?.length) tree.addLine(target, ev.line.map(m => m.uci));
-    lctrl.orientation = ev.orientation || pos.turn;
+    // (a new position faces the side to move; the coach's reply on the student's position leaves the board as it is)
+    if (ev.orientation || !ev.played) lctrl.orientation = ev.orientation || pos.turn;
     lesson.shapes = ev.shapes?.length ? { fen, shapes: ev.shapes } : null;
     lesson.caption = ev.caption ? { fen, text: ev.caption } : null;
     lesson.question = ev.askMove ? { fen } : null;
@@ -356,6 +381,7 @@ function Lessons({ route }) {
     const parent = lctrl.node;
     const r = lctrl.play(uci);
     if (!r) return;
+    studentPlayed();
     if (lesson.question && repKey(lesson.question.fen) === repKey(parent.fen)) {
       lesson.question = null;
       coach.send?.(`I play ${r.node.label}`, { label: `My answer: ${r.node.label}` });
@@ -363,20 +389,22 @@ function Lessons({ route }) {
   }
 
   const node = lctrl.node;
-  const shapes = lesson.shapes && repKey(lesson.shapes.fen) === repKey(node.fen) ? lesson.shapes.shapes : [];
+  const said = marksHere(lesson.voiceMarks, lctrl.tree, node.fen);
+  const shapes = [...(lesson.shapes && repKey(lesson.shapes.fen) === repKey(node.fen) ? lesson.shapes.shapes : []), ...(said?.shapes || [])];
   const caption = lesson.caption && repKey(lesson.caption.fen) === repKey(node.fen) ? lesson.caption.text : null;
   const asking = lesson.question && repKey(lesson.question.fen) === repKey(node.fen);
 
-  return html`<div class="workspace two">
+  return html`<div class="workspace two" ref=${split.root}>
     <div class="board-col">
+      ${split.board}
       <div class="board-area">
-        <${Board} fen=${node.fen} orientation=${lctrl.orientation} lastMove=${lctrl.lastMove} movable="both" onMove=${onMove} shapes=${shapes} banner=${asking ? 'Your move — what would you play?' : null} />
+        <${Board} fen=${node.fen} orientation=${lctrl.orientation} lastMove=${lctrl.lastMove} movable="both" onMove=${onMove} shapes=${shapes} highlights=${said?.squares} banner=${asking ? 'Your move — what would you play?' : null} />
       </div>
       ${caption && html`<div class="board-caption">${caption}</div>`}
       <div class="board-controls">
         <button class="btn icon" onClick=${() => lctrl.first()}>⏮</button>
-        <button class="btn icon" onClick=${() => lctrl.prev()}>◀</button>
-        <button class="btn icon" onClick=${() => lctrl.next()}>▶</button>
+        <button class="btn icon" ...${holdable(() => lctrl.prev())}>◀</button>
+        <button class="btn icon" ...${holdable(() => lctrl.next())}>▶</button>
         <button class="btn icon" onClick=${() => lctrl.last()}>⏭</button>
         <button class="btn icon" onClick=${() => lctrl.flip()}>⇅</button>
       </div>

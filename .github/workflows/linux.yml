@@ -1,4 +1,5 @@
-# The Linux version of Plymentor: built and tested on Linux (Ubuntu 24.04), its packages installed and started on other
+# The Linux version of Plymentor: built on Linux (Ubuntu 24.04), its unit tests and packages, the end-to-end test of the
+# app from build/, of the AppImage and of the installed .deb (side by side), and its packages installed and started on other
 # distributions. The packages are this run's artifacts; a release's latest-linux.yml is signed afterwards on the release
 # computer (npm run release:sign -- --linux): the release key never comes here.
 name: Linux
@@ -17,9 +18,9 @@ concurrency:
 
 jobs:
   build:
-    name: Build and test (Ubuntu 24.04)
+    name: Build, unit tests and packages (Ubuntu 24.04)
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -28,41 +29,23 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: System packages (a display for the window, FUSE for the AppImage, rpm for the .rpm)
+      - name: System packages (rpm for the .rpm)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth fuse3 rpm libgtk-3-0t64 libnss3 libgbm1 libasound2t64 libxss1 libxtst6 libsecret-1-0 libnotify4
+          sudo apt-get install -y --no-install-recommends rpm
 
       - name: Dependencies (node-pty is compiled for Linux)
         run: npm ci
 
-      - name: A native Stockfish 19 for the unit tests
+      - name: Stockfish 19 (the program the app ships) and Maia 3's model, for the build and the unit tests
         run: |
-          mkdir -p "$RUNNER_TEMP/stockfish"
-          curl -fsSL https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-linux-x86-64-universal.tar.gz | tar -xz -C "$RUNNER_TEMP/stockfish"
-          sf=$(find "$RUNNER_TEMP/stockfish" -type f -name 'stockfish*' -perm -u+x | head -1)
-          echo "STOCKFISH_PATH=$sf" >> "$GITHUB_ENV"
+          sf="$(node scripts/stockfish-native.mjs | tail -1)/stockfish"
           echo "uci" | "$sf" | grep -m1 "id name"
+          node scripts/maia-model.mjs | tail -1
 
       # (each step after the dependencies runs even when one before it failed: every run says as much as it can)
       - name: Unit tests
         run: npm test
-
-      - name: Build
-        if: ${{ !cancelled() }}
-        run: npm run build
-
-      - name: End to end, the app from build/ (tested as an AppImage)
-        if: ${{ !cancelled() }}
-        run: |
-          # Ubuntu 24.04 lets only programs with an AppArmor profile use user namespaces, which Chromium's sandbox
-          # needs: the development Electron has none (the .deb installs one, the AppImage starts without the sandbox
-          # there — both tested below with the restriction on), so it is lifted for this run only
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          status=0
-          xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e || status=$?
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1 || true
-          exit $status
 
       - name: Packages (AppImage, .deb, .rpm)
         if: ${{ !cancelled() }}
@@ -74,18 +57,78 @@ jobs:
           ls -l release
           cat release/latest-linux.yml
           dpkg-deb --info release/plymentor_*_amd64.deb
-          dpkg-deb --contents release/plymentor_*_amd64.deb | grep -E 'install-update|apparmor|package-type|pty\.node|plymentor\.desktop|/plymentor$'
+          dpkg-deb --contents release/plymentor_*_amd64.deb | grep -E 'install-update|apparmor|package-type|pty\.node|plymentor\.desktop|/plymentor$|stockfish/'
+          dpkg-deb --contents release/plymentor_*_amd64.deb | grep -E '^-rwxr-xr-x .*/desktop/stockfish/stockfish$' # (it can be run)
           rpm -qpR release/plymentor-*.x86_64.rpm
-          rpm -qpl release/plymentor-*.x86_64.rpm | grep -E 'install-update|pty\.node|plymentor\.desktop'
+          rpm -qpl release/plymentor-*.x86_64.rpm | grep -E 'install-update|pty\.node|plymentor\.desktop|stockfish/stockfish'
 
-      - name: End to end, the AppImage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
+        with:
+          name: plymentor-linux
+          compression-level: 0 # (packed already)
+          path: |
+            release/Plymentor-*-x86_64.AppImage
+            release/plymentor_*_amd64.deb
+            release/plymentor-*.x86_64.rpm
+            release/latest-linux.yml
+          if-no-files-found: error
+
+  e2e:
+    name: End to end (${{ matrix.name }})
+    needs: build
+    if: ${{ !cancelled() }} # (also when a unit test failed: the packages are there)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 'the app from build/', kind: build }
+          - { name: the AppImage, kind: appimage }
+          - { name: the .deb installed, kind: deb }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: System packages (a display for the window, FUSE for the AppImage)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth fuse3 libgtk-3-0t64 libnss3 libgbm1 libasound2t64 libxss1 libxtst6 libsecret-1-0 libnotify4
+
+      - name: Dependencies
+        run: npm ci
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.kind != 'build'
+        with:
+          name: plymentor-linux
+          path: release
+
+      - name: Build and run (tested as an AppImage)
+        if: matrix.kind == 'build'
+        run: |
+          node node_modules/electron/install.js # (Electron's program: npm does not download it)
+          npm run build
+          # Ubuntu 24.04 lets only programs with an AppArmor profile use user namespaces, which Chromium's sandbox
+          # needs: the development Electron has none (the .deb installs one, the AppImage starts without the sandbox
+          # there — both tested with the restriction on), so it is lifted here
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
+
+      - name: Run the AppImage
+        if: matrix.kind == 'appimage'
         run: |
           image=$(ls release/Plymentor-*-x86_64.AppImage)
+          chmod +x "$image"
           E2E_EXE="$PWD/$image" xvfb-run -a -s "-screen 0 1920x1080x24" npm run test:e2e
 
-      - name: End to end, the .deb installed
-        if: ${{ !cancelled() }}
+      - name: Install and run the .deb
+        if: matrix.kind == 'deb'
         run: |
           sudo apt-get install -y ./release/plymentor_*_amd64.deb
           ls -l /opt/Plymentor/chrome-sandbox /opt/Plymentor/resources/install-update /etc/apparmor.d/plymentor || true
@@ -95,7 +138,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-failure
+          name: e2e-failure-${{ matrix.kind }}
           path: |
             test/.tmp/*.png
             test/.tmp/e2e-home/logs/
@@ -103,23 +146,12 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true # (test/.tmp)
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: plymentor-linux
-          path: |
-            release/Plymentor-*-x86_64.AppImage
-            release/plymentor_*_amd64.deb
-            release/plymentor-*.x86_64.rpm
-            release/latest-linux.yml
-          if-no-files-found: error
-
   distros:
     # each package installed with the distribution's own package manager (its dependencies resolved there), and the
     # app started: its window loads the app (in a container: without Chromium's sandbox, which containers do not allow)
     name: Install and start (${{ matrix.name }})
     needs: build
-    if: ${{ !cancelled() }} # (also when a test of the build job failed: its packages are there)
+    if: ${{ !cancelled() }} # (also when a unit test failed: the packages are there)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -177,3 +209,7 @@ jobs:
           if grep -Eq 'uncaught exception|unhandled rejection|could not start' /tmp/plymentor-home/logs/plymentor.log; then exit 1; fi
           shows || { echo "The app has quit:"; tail -50 /tmp/app.log; exit 1; }
           grep -q 'coach host listening' /tmp/plymentor-home/logs/plymentor.log
+          # the official Stockfish runs on this distribution (its C library is new enough)
+          sf=/opt/Plymentor/resources/app.asar.unpacked/build/desktop/stockfish/stockfish
+          if [ "${{ matrix.kind }}" = appimage ]; then (cd /tmp && "$APP" --appimage-extract 'resources/app.asar.unpacked/build/desktop/stockfish/*' >/dev/null); sf=$(find /tmp/squashfs-root /tmp/AppDir -name stockfish -type f 2>/dev/null | head -1); fi
+          echo uci | "$sf" | grep -m1 'id name'

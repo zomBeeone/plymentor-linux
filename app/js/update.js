@@ -147,8 +147,8 @@ const HOW = {
   portable: 'This is a portable .exe: Plymentor’s releases come as an installer. Install it once — your games and settings stay — and the next updates come by themselves.',
   installed: 'The installed Plymentor downloads only the parts of the new version that changed (usually a few MB).',
   appimage: 'The AppImage downloads only the parts of the new version that changed (usually a few MB).',
-  deb: 'The new package is downloaded whole (about 80 MB); installing it asks for your password.',
-  rpm: 'The new package is downloaded whole (about 80 MB); installing it asks for your password.',
+  deb: 'The new package is downloaded whole (more than 200 MB); installing it asks for your password.',
+  rpm: 'The new package is downloaded whole (more than 200 MB); installing it asks for your password.',
 };
 
 /** Settings → Updates. */
@@ -160,7 +160,7 @@ export function UpdateSettings() {
   const when = c && new Date(c.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   return html`<div class="card">
     <h2>Updates</h2>
-    <p class="muted" style="margin-top:0">This is Plymentor ${u.version}${KIND[u.mode] ?? (u.platform === 'linux' ? ' (neither the AppImage nor a .deb or .rpm package: it is not updated)' : ' (neither installed nor the portable .exe: it is not updated)')}. Plymentor looks for new versions on its <a href="https://github.com/zomBeeone/plymentor/releases" target="_blank" rel="noopener noreferrer">releases page</a> and asks you before it updates. It installs only updates signed by Studio Nox, Plymentor’s maker. Your games, analyses, settings, the coach’s notes and your game database stay as they are; before installing, Plymentor saves a backup of your games in the data folder (backups).</p>
+    <p class="muted" style="margin-top:0">This is Plymentor ${u.version}${KIND[u.mode] ?? (u.platform === 'linux' ? ' (neither the AppImage nor a .deb or .rpm package: it is not updated)' : ' (neither installed nor the portable .exe: it is not updated)')}. Plymentor looks for new versions on its <a href=${`https://github.com/zomBeeone/plymentor${u.platform === 'linux' ? '-linux' : ''}/releases`} target="_blank" rel="noopener noreferrer">releases page</a> and asks you before it updates. It installs only updates signed by Studio Nox, Plymentor’s maker. Your games, analyses, settings, the coach’s notes and your game database stay as they are; before installing, Plymentor saves a backup of your games in the data folder (backups).</p>
     ${u.release && u.mode !== 'none'
       ? html`<div class=${cls('banner info update', 'in-card')}><${UpdateNow} u=${u} busy=${busy} setBusy=${setBusy} /></div>`
       : u.state === 'checking'

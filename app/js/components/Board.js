@@ -1,11 +1,14 @@
 // Chessground (lichess board) wrapped as a Preact component, with a promotion picker.
-import { html, useEffect, useRef, useState } from '../../vendor/preact.js';
+import { html, useEffect, useLayoutEffect, useRef, useState } from '../../vendor/preact.js';
 import { Chessground } from '../../vendor/chessground.js';
 import { tryPos, dests as destsOf, isPromotion, turnOf } from '../chess.js';
 import { pieceUrl } from '../board-theme.js';
 import { state } from '../store.js';
+import { holding } from '../hold.js';
 
 const GLYPH_COLORS = { great: '#0ca30c', inaccuracy: '#fab219', mistake: '#ec835a', blunder: '#d03b3b' };
+// (the arrows of Maia's likely moves: chessground's own brushes are the coach's marks and Stockfish's pale blue)
+const MAIA_BRUSH = { key: 'mo', color: '#d9822b', opacity: 0.8, lineWidth: 10 };
 const GLYPHS = { great: '!!', inaccuracy: '?!', mistake: '?', blunder: '??' };
 
 /** A judgement badge drawn in the corner of a square (chessground custom SVG, 100x100 square space). */
@@ -22,12 +25,20 @@ export function glyphShape(square, classification) {
   };
 }
 
+/** A FEN's piece placement with the pieces on `squares` (names: "h1") left out. */
+function without(placement, squares) {
+  if (!squares?.length) return placement;
+  const rows = placement.split('/').map(r => [...r.replace(/\d/g, d => '.'.repeat(Number(d)))]);
+  for (const sq of squares) if (rows[8 - Number(sq[1])]) rows[8 - Number(sq[1])]['abcdefgh'.indexOf(sq[0])] = '.';
+  return rows.map(r => r.join('').replace(/\.+/g, m => String(m.length))).join('/');
+}
+
 function cgConfig(p) {
   const pos = tryPos(p.fen);
   const turn = turnOf(p.fen);
   const canMove = !!pos && !p.viewOnly && !!p.movable && (p.movable === 'both' || p.movable === turn);
   return {
-    fen: String(p.fen).split(' ')[0],
+    fen: without(String(p.fen).split(' ')[0], p.hide),
     orientation: p.orientation || 'white',
     turnColor: turn,
     lastMove: p.lastMove && p.lastMove.length === 2 ? p.lastMove : undefined,
@@ -35,9 +46,9 @@ function cgConfig(p) {
     coordinates: p.coordinates !== false && state.settings?.board?.coords !== false,
     viewOnly: !!p.viewOnly,
     movable: { free: false, color: canMove ? turn : undefined, dests: canMove ? destsOf(pos) : new Map(), showDests: true },
-    drawable: { enabled: !p.viewOnly, visible: true, autoShapes: (p.shapes || []).filter(Boolean) },
+    drawable: { enabled: !p.viewOnly, visible: true, autoShapes: (p.shapes || []).filter(Boolean), brushes: { maia: MAIA_BRUSH } },
     highlight: { lastMove: true, check: true, custom: new Map(Object.entries(p.highlights || {})) },
-    animation: { enabled: p.animation !== false, duration: 180 },
+    animation: { enabled: p.animation !== false && !holding(), duration: 180 },
     premovable: { enabled: false },
     draggable: { enabled: !p.viewOnly, showGhost: true },
     selectable: { enabled: !p.viewOnly },
@@ -46,7 +57,8 @@ function cgConfig(p) {
 
 /**
  * props: fen, orientation, lastMove [orig, dest], movable ('both'|'white'|'black'|false), onMove(uci),
- *        shapes (auto shapes), highlights { square: class }, viewOnly, banner, onClick
+ *        shapes (auto shapes), highlights { square: class }, viewOnly, banner, onClick, hide (squares whose pieces
+ *        are not shown — the position keeps them: a king the Book reader put in where a book's diagram has none)
  */
 export function Board(props) {
   const el = useRef();
@@ -108,18 +120,21 @@ export function Board(props) {
     };
   }, []);
 
-  useEffect(() => {
+  // (before the screen is painted: the board in step with what changes around it)
+  useLayoutEffect(() => {
     if (!cg.current) return;
     if (lastFen.current !== props.fen) {
       cg.current.setShapes([]);
       lastFen.current = props.fen;
     }
     cg.current.set(cgConfig(props));
+    // (going through moves: each drawn in its own frame, none left for a redraw that the next one would replace)
+    if (holding()) cg.current.state.dom.redrawNow();
     if (lastOrientation.current !== props.orientation) {
       lastOrientation.current = props.orientation;
       resyncSoon(); // a new orientation rebuilds the board (see resyncSoon)
     }
-  }, [props.fen, props.orientation, props.lastMove?.join(), props.movable, props.viewOnly, JSON.stringify(props.shapes || []), JSON.stringify(props.highlights || {})]);
+  }, [props.fen, props.orientation, props.lastMove?.join(), props.movable, props.viewOnly, JSON.stringify(props.shapes || []), JSON.stringify(props.highlights || {}), (props.hide || []).join()]);
 
   const choose = role => {
     const p = propsRef.current;

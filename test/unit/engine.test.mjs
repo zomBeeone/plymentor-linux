@@ -244,6 +244,10 @@ test('the coach’s tools run here and validate their input', { skip, timeout: 1
   const loud = await t('speak', { text: 'Hello' });
   assert.equal(loud.isError, false);
   assert.ok(ui.some(e => e.action === 'speak' && e.text === 'Hello'));
+  // a whole reply, however long, goes to the page (it is read like a book there)
+  const lesson = 'The knight on d5 dominates the bishop. '.repeat(500).trim();
+  assert.equal((await t('speak', { text: lesson })).content, 'Said out loud in the app.');
+  assert.equal(ui.findLast(e => e.action === 'speak').text, lesson);
   assert.equal(all('SELECT * FROM exercises').length >= 1, true);
 });
 
@@ -340,6 +344,59 @@ test('the coach shows a position with the moves that lead to it, and takes the s
   assert.equal(ui.length, n, 'nothing happens on the screen after an error');
 });
 
+test('the coach plays its moves on the student’s board, and a FEN a few squares off their position is refused', async () => {
+  const ui = [];
+  const t = (name, input, screen) => executeTool(name, input, { emit: e => ui.push(e), screen });
+  const last = () => ui.at(-1);
+  // a lesson: the student (White) has played 1. e4, the coach means 1... Nh6
+  const lesson = { view: 'lesson', context: { mode: 'lesson', ucis: ['e2e4'] } };
+  const here = playLine(INITIAL_FEN, ['e4']).fen;
+  const after = playLine(here, ['Nh6']).fen;
+
+  // the knight written as White's, the one on g8 left there: refused, naming the move and what is off
+  const slip = await t('set_board', { fen: 'rnbqkbnr/pppppppp/7N/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 1 2' }, lesson);
+  assert.equal(slip.isError, true);
+  assert.match(slip.content, /closest to the position after Nh6 \(rnbqkb1r\/pppppppp\/7n\//);
+  assert.match(slip.content, /h6 has a White knight \(N\) where it should have a Black knight \(n\); g8 has a Black knight \(n\) where it should have nothing/);
+  assert.match(slip.content, /White's pieces are capital letters/);
+  assert.match(slip.content, /make_move with the move \(moves: \["Nh6"\]\)/);
+  // the right pieces with the wrong side to move: refused too (the board would turn to the coach's side)
+  assert.match((await t('set_board', { fen: after.replace(' w ', ' b ') }, lesson)).content, /it is White to move there, not Black/);
+  const n = ui.length;
+  // the right FEN, whatever its castling field says, is that move from the student's position
+  const right = await t('set_board', { fen: after.replace(' KQkq ', ' - ') }, lesson);
+  assert.equal(right.isError, false, right.content);
+  assert.equal(ui.length, n + 1, 'nothing reached the board before');
+  assert.deepEqual([last().fen, last().played, last().pathFrom], [after, { from: here, ucis: ['g8h6'] }, 'board']);
+  // a position of the coach's own, said so, is shown as it is
+  const own = await t('set_board', { fen: 'rnbqkbnr/pppppppp/7N/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 1 2', new_position: true }, lesson);
+  assert.equal(own.isError, false, own.content);
+  assert.equal(last().played, null);
+  // and one far from theirs needs no word
+  assert.equal((await t('set_board', { fen: '8/8/4k3/8/8/4K3/4P3/8 w - - 0 1' }, lesson)).isError, false);
+
+  // make_move: from the position on the student's board, here one set up for a lesson
+  const START = '8/8/4k3/8/8/4K3/4P3/8 b - - 0 1';
+  const setUp = { view: 'lesson', context: { mode: 'lesson', startFen: START, ucis: ['e6d6'] } };
+  const made = await t('make_move', { moves: ['Kd4'], ask_move: true, caption: 'The opposition' }, setUp);
+  assert.equal(made.isError, false, made.content);
+  assert.equal(made.content, "Played 2. Kd4 on the student's board (Black to move). They will answer by playing a move; end your turn now and wait for it.");
+  assert.deepEqual([last().played, last().path, last().orientation, last().askMove, last().caption], [{ from: playLine(START, ['Kd6']).fen, ucis: ['e3d4'] }, null, null, true, 'The opposition']);
+  const illegal = await t('make_move', { moves: ['Kd5'] }, setUp);
+  assert.equal(illegal.isError, true);
+  assert.match(illegal.content, /Illegal or unreadable move "Kd5" .* Legal moves: .*Kd4.*make_move plays from the position on the student's board/);
+  // not in the student's game against Stockfish, and not where there is no board
+  assert.match((await t('make_move', { moves: ['Kd4'] }, { view: 'play', context: { mode: 'play', ucis: ['e2e4'] } })).content, /Stockfish, which makes the other side's moves/);
+  assert.match((await t('make_move', { moves: ['Kd4'] }, { view: 'reports', context: { report: { id: 1 } } })).content, /shows no board/);
+
+  // in a game on the Board: a position back in it, and one a move after an earlier one (a variation off the game)
+  const game = { view: 'analysis', context: { mode: 'analysis', ucis: ['e2e4', 'e7e5', 'g1f3', 'b8c6'] } };
+  await t('set_board', { fen: playLine(INITIAL_FEN, ['e4', 'e5']).fen }, game);
+  assert.deepEqual([last().played, last().path.map(m => m.uci), last().pathFrom], [null, ['e2e4', 'e7e5'], 'board']);
+  await t('set_board', { fen: playLine(INITIAL_FEN, ['e4', 'e5', 'Nf3', 'd6']).fen }, game);
+  assert.deepEqual([last().played, last().path.map(m => m.uci)], [{ from: playLine(INITIAL_FEN, ['e4', 'e5', 'Nf3']).fen, ucis: ['d7d6'] }, ['e2e4', 'e7e5', 'g1f3', 'd7d6']]);
+});
+
 test('the coach sees whether the student’s Stockfish is on, and switches it on or off', async () => {
   const ui = [];
   const t = (name, input, screen = null) => executeTool(name, input, { emit: e => ui.push(e), screen });
@@ -388,6 +445,59 @@ test('the coach sees whether the student’s Stockfish is on, and switches it on
   const n = ui.length;
   for (const bad of [{}, { on: 'yes' }, { on: true, screen: 'games' }, { on: true, where: 'board' }]) assert.equal((await t('set_engine', bad)).isError, true, JSON.stringify(bad));
   assert.equal(ui.length, n, 'nothing happens on the screen after an error');
+});
+
+test('the arrow buttons: Stockfish’s best-move arrow apart from its lines — never the arrow without them —, each screen its own; the coach is told', async () => {
+  const { engineSwitches, setEngineSwitch, engineArrows, engineArrowChoices, toggleEngineArrows } = await import('../../app/js/engine.js');
+  const { state: store } = await import('../../app/js/store.js');
+  // not chosen yet: as Settings' "Best-move arrow" was (on unless turned off there)
+  assert.deepEqual(engineArrowChoices(), { board: true, openings: true, books: true });
+  store.settings = { board: { bestArrow: false } };
+  assert.deepEqual(engineArrowChoices(), { board: false, openings: false, books: false });
+  store.settings = null;
+  // lines on: the button turns the arrow off and on, the lines staying
+  setEngineSwitch('board', true);
+  toggleEngineArrows('board');
+  assert.deepEqual([engineSwitches().board, engineArrows('board')], [true, false], 'only the lines');
+  toggleEngineArrows('board');
+  assert.deepEqual([engineSwitches().board, engineArrows('board')], [true, true]);
+  // lines off: the button turns both on (whatever was chosen); the switch alone keeps the choice for when it is on again
+  setEngineSwitch('openings', false);
+  toggleEngineArrows('openings');
+  assert.deepEqual([engineSwitches().openings, engineArrows('openings')], [true, true], 'the arrow brings its lines');
+  toggleEngineArrows('openings');
+  setEngineSwitch('openings', false);
+  toggleEngineArrows('openings');
+  assert.deepEqual([engineSwitches().openings, engineArrows('openings')], [true, true], 'from lines without arrow, switched off: both on');
+  toggleEngineArrows('openings');
+  setEngineSwitch('openings', false);
+  setEngineSwitch('openings', true);
+  assert.deepEqual([engineSwitches().openings, engineArrows('openings')], [true, false], 'the switch alone: lines as before, without the arrow');
+  assert.deepEqual(engineArrowChoices(), { board: true, openings: false, books: true }, 'each screen its own');
+  toggleEngineArrows('games');
+  assert.equal(Object.hasOwn(engineArrowChoices(), 'games'), false, 'no such screen');
+
+  // the coach: the lines without the arrow where the student turned it off
+  const t = (name, input, screen) => executeTool(name, input, { emit: () => {}, screen });
+  const at = (view, board, openings, engineArrows) => ({ view, context: { mode: view, ucis: ['e2e4'] }, engines: { board, openings, books: true }, engineArrows });
+  const plain = { board: false, openings: true, books: false };
+  const said = async screen => (await t('get_board_state', {}, screen)).content.split('\n')[1];
+  assert.equal(await said(at('analysis', true, false, plain)), 'Live Stockfish analysis on this screen: on — the student sees its evaluation bar and engine lines, but no best-move arrow (they turned its arrow off); on the Openings screen: off.');
+  assert.equal(await said(at('openings', false, true, plain)), 'Live Stockfish analysis on this screen: on — the student sees its evaluation bar, engine lines and best-move arrow; on the Board screen: off.', 'another screen’s arrow off');
+  assert.match(await said({ ...at('books', true, true, plain), context: { mode: 'book', ucis: ['e2e4'] } }), /^Live Stockfish analysis on the Book reader's board: on — the student sees its evaluation bar and engine lines, but no best-move arrow/);
+  assert.equal(
+    (await t('set_engine', { on: true }, at('analysis', false, false, plain))).content,
+    "Switched on the student's live Stockfish analysis on the Board screen: they see its evaluation bar and engine lines there, but no best-move arrow (they turned it off).",
+  );
+  assert.equal(
+    (await t('set_engine', { on: true, screen: 'both' }, at('reports', false, false, plain))).content,
+    "Switched on the student's live Stockfish analysis on the Board and Openings screens: they see its evaluation bar, engine lines and best-move arrow there. The student has turned its best-move arrow off on the Board screen: they see its lines there, but no arrow on the board.",
+  );
+  assert.equal(
+    (await t('set_engine', { on: true }, at('analysis', true, false, plain))).content,
+    "The student's live Stockfish analysis on the Board screen was already on. The student has turned its best-move arrow off on the Board screen: they see its lines there, but no arrow on the board.",
+  );
+  assert.equal((await t('set_engine', { on: false }, at('analysis', true, false, plain))).content, "Switched off the student's live Stockfish analysis on the Board screen: they see no evaluation bar, engine lines or best-move arrow there; your own Stockfish tools work as always.");
 });
 
 test('the coach reads the repertoire, adds lines and removes them', async () => {

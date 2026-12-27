@@ -18,8 +18,10 @@ const MODES = {
 
 /**
  * ctx: { mode, startFen, ucis (moves from startFen to the current position), fen (fallback), gameId,
- *        engine: { depth, lines: [{ score, pv }] }, lastMove: { san, classification, best, ... },
- *        lastComment, play: { level, color }, exercise: { prompt }, orientation, note }
+ *        engine: { depth, lines: [{ score, pv }] }, maia: { rating, moves: [{ uci, p }], win, draw, loss } (Maia's live
+ *        panel), lastMove: { san, classification, best, ... }, comment (the note on the move the student sees),
+ *        commentFrom ('pgn' | 'repertoire'), lastComment, play: { opponent, level, rating, color, byCoach, goal },
+ *        drill: { color, group }, exercise: { prompt }, orientation, note }
  */
 export function buildBoardContext(ctx = {}) {
   const L = ['<board_context>'];
@@ -56,9 +58,12 @@ export function buildBoardContext(ctx = {}) {
       L.push(`Loaded game: ${gameSummary(g)}${color ? ` — the student played ${color}` : ''}${g.analysis ? ' (engine-analysed)' : ''}`);
     }
   }
-  if (ctx.play) L.push(`Training game vs Stockfish (${ctx.play.level || 'engine'}); the student plays ${ctx.play.color}.`);
+  if (ctx.play)
+    L.push(
+      `Training game vs ${ctx.play.opponent === 'maia' ? `Maia, which plays like people rated ${ctx.play.rating ?? '?'}` : `Stockfish (${ctx.play.level || 'engine'})`}; the student plays ${ctx.play.color}.${ctx.play.byCoach ? ` You started it (start_training_game)${ctx.play.goal ? ` with the goal: ${String(ctx.play.goal).slice(0, 200)}` : ''}.` : ''}`,
+    );
   if (ctx.exercise?.prompt) L.push(`Exercise: ${ctx.exercise.prompt}`);
-  if (ctx.drill) L.push(`Repertoire drill (${ctx.drill.color}).`);
+  if (ctx.drill) L.push(`${ctx.drill.learn ? 'Learning repertoire lines' : 'Repertoire drill'} (${ctx.drill.color}${ctx.drill.group ? `, the group "${String(ctx.drill.group).slice(0, 60)}"` : ', all its lines'}).`);
   if (sans.length) {
     const shown = sans.length > 120 ? `… (${sans.length - 120} earlier plies omitted) ` : '';
     let p = start.clone();
@@ -85,6 +90,15 @@ export function buildBoardContext(ctx = {}) {
       if (s.length) L.push(`  ${i + 1}) ${formatScore(l.score)}: ${formatLine(pos, s)}`);
     });
   }
+  const maia = ctx.maia?.moves;
+  if (Array.isArray(maia) && maia.length && !over) {
+    const pct = p => `${p < 0.01 ? '<1' : Math.round(p * 100)}%`;
+    const named = maia.map(m => ({ m, move: moveFromUci(pos, m.uci) })).filter(x => x.move);
+    const side = pos.turn === 'white' ? 'White' : 'Black';
+    L.push(
+      `Live Maia (the moves players rated ${ctx.maia.rating} choose here, as the student sees them): ${named.map(x => `${makeSan(pos, x.move)} ${pct(x.m.p)}`).join(', ')}${ctx.maia.win !== undefined ? `; their games from here: ${side} wins ${pct(ctx.maia.win)}, draws ${pct(ctx.maia.draw)}, loses ${pct(ctx.maia.loss)}` : ''}.`,
+    );
+  }
   if (ctx.lastMove?.san) {
     const lm = ctx.lastMove;
     L.push(
@@ -92,6 +106,8 @@ export function buildBoardContext(ctx = {}) {
     );
   }
   if (ctx.lastComment) L.push(`Your previous short comment to the student: "${String(ctx.lastComment).slice(0, 600)}"`);
+  if (ctx.comment)
+    L.push(`The note on this move that the student sees (${ctx.commentFrom === 'repertoire' ? 'in their repertoire' : "from the game's PGN"}, not written by you): "${String(ctx.comment).slice(0, 1000)}"`);
   if (ctx.note) L.push(String(ctx.note).slice(0, 1000));
   L.push('</board_context>');
   return L.join('\n');

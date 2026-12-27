@@ -46,3 +46,30 @@ test('the data folder: %LOCALAPPDATA% on Windows, the XDG data folder on Linux',
   assert.equal(dataRoot({ XDG_DATA_HOME: 'relative' }, 'linux'), join(homedir(), '.local', 'share'), 'a relative XDG_DATA_HOME is ignored');
   assert.equal(dataRoot({}, 'linux'), join(homedir(), '.local', 'share'));
 });
+
+test('each system’s releases and source code have their own repository', async () => {
+  const { repository, repositoryUrl } = await import('../../desktop/repository.js');
+  assert.equal(repositoryUrl('linux'), 'https://github.com/zomBeeone/plymentor-linux');
+  assert.equal(repositoryUrl('win32'), 'https://github.com/zomBeeone/plymentor');
+  assert.equal(repository('darwin'), 'plymentor');
+});
+
+test('Stockfish’s Linux archive: the files asked for are taken out of the .tar.gz, a broken one is refused', async () => {
+  const { untar } = await import('../../scripts/stockfish-native.mjs');
+  const { gzipSync } = await import('node:zlib');
+  const entry = (name, text, type = '0') => {
+    const h = Buffer.alloc(512);
+    h.write(name, 0);
+    h.write('0000755\0', 100);
+    h.write(`${text.length.toString(8).padStart(11, '0')}\0`, 124);
+    h.write('        ', 148);
+    h.write(type, 156);
+    h.write(`${h.reduce((a, b) => a + b, 0).toString(8).padStart(6, '0')}\0 `, 148);
+    return Buffer.concat([h, Buffer.from(text), Buffer.alloc((512 - (text.length % 512)) % 512)]);
+  };
+  const tar = Buffer.concat([entry('stockfish/', '', '5'), entry('stockfish/wiki/Home.md', 'x'.repeat(700)), entry('stockfish/stockfish-linux', 'the program'), entry('stockfish/AUTHORS', 'the authors'), Buffer.alloc(1024)]);
+  const files = untar(gzipSync(tar), ['stockfish-linux', 'AUTHORS', 'missing']);
+  assert.deepEqual([...files].map(([n, b]) => [n, b.toString()]), [['stockfish-linux', 'the program'], ['AUTHORS', 'the authors']]);
+  tar[513] ^= 1;
+  assert.throws(() => untar(gzipSync(Buffer.concat([Buffer.from(tar.subarray(0, 512)), Buffer.alloc(512, 7), tar.subarray(1024)])), ['AUTHORS']), /broken/);
+});

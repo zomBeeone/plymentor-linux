@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
-import { request } from 'node:http';
+import { request, createServer } from 'node:http';
 import { EventEmitter } from 'node:events';
 import { ROOT } from './setup.mjs';
 import { COACH_PROTOCOL } from '../../shared/protocol.js';
@@ -115,6 +115,118 @@ const req = (ws, type, data = {}) => {
   return waitMsg(ws, m => m.t === 'reply' && m.id === id && !m.event, 30000);
 };
 
+test('a request while the startup prompt is pending waits for the coach behind it; an automatic one is dropped', () => {
+  const session = new terminal.CoachSession({ userId: USER, port: {}, mcpScript: MCP_SCRIPT });
+  session.state = 'running';
+  session.pending = 'initial coach prompt';
+  assert.deepEqual(session.request('move comment', { ifIdle: true }), { sent: false, reason: 'starting' });
+  assert.deepEqual(session.chatMessages, []);
+  assert.deepEqual(session.request('follow-up request'), { sent: true, queued: true });
+  assert.equal(session.pending, 'initial coach prompt After that: follow-up request');
+  assert.deepEqual(session.chatMessages.map(m => m.text), ['follow-up request']);
+});
+
+test('the chat view: the coach learns of it with the next message, and that it is off from its own coach_reply', () => {
+  const session = new terminal.CoachSession({ userId: USER, port: {}, mcpScript: MCP_SCRIPT });
+  session.state = 'running';
+  session.proc = {};
+  const typed = [];
+  session.type = line => typed.push(line) > 0;
+  try {
+    session.request('in the terminal');
+    assert.equal(session.awaiting, false, 'the terminal needs no reply through the tool');
+    session.setChatMode(true);
+    session.request('first');
+    session.request('second');
+    assert.equal(typed[0], 'in the terminal');
+    assert.match(typed[1], /^\[App\] I switched to the chat view: .* My message: first$/);
+    assert.equal(typed[2], 'second', 'told once');
+    assert.equal(session.chatMessages.at(-2).text, 'first', 'the student sees only their own words');
+    assert.match(session.chatReply('**Yes**'), /^Shown to the student/);
+    session.setChatMode(false);
+    assert.match(session.chatReply('**No**'), /reads the terminal now/);
+    session.setChatMode(true);
+    session.request('third');
+    assert.match(typed[3], /switched to the chat view/, 'told again after it was told otherwise');
+  } finally {
+    session.kill();
+  }
+});
+
+test('the chat view and the voice: speak says nothing there, and switching the voice takes no turn until the terminal is back', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const session = new terminal.CoachSession({ userId: USER, port: {}, mcpScript: MCP_SCRIPT });
+  session.state = 'running';
+  session.proc = {};
+  const typed = [];
+  session.type = line => typed.push(line) > 0;
+  try {
+    session.setChatMode(true);
+    session.setVoice(true);
+    t.mock.timers.tick(2000);
+    assert.deepEqual(typed, []);
+    session.setChatMode(false);
+    t.mock.timers.tick(2000);
+    assert.equal(typed.length, 1);
+    assert.match(typed[0], /I switched your voice on/);
+  } finally {
+    session.kill();
+  }
+});
+
+test('the chat view points to the terminal when no reply came and it stands still; a reply takes that back', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const session = new terminal.CoachSession({ userId: USER, port: {}, mcpScript: MCP_SCRIPT });
+  session.state = 'running';
+  session.proc = {};
+  session.type = () => true;
+  session.setChatMode(true);
+  session.request('question');
+  t.mock.timers.tick(9000);
+  session.watchQuiet(); // (output: the coach is at work)
+  t.mock.timers.tick(9000);
+  assert.equal(session.status().chatWaiting, false);
+  t.mock.timers.tick(1500);
+  assert.equal(session.status().chatWaiting, true);
+  session.chatReply('here it is');
+  assert.equal(session.status().chatWaiting, false);
+  t.mock.timers.tick(60_000);
+  assert.equal(session.status().chatWaiting, false, 'nothing is waited for after the reply');
+});
+
+test('idle-only chat requests are rejected while normal app requests preserve CLI input behavior', () => {
+  const session = new terminal.CoachSession({ userId: USER, port: {}, mcpScript: MCP_SCRIPT });
+  session.state = 'running';
+  session.proc = {};
+  let typed = 0;
+  session.type = () => { typed++; return true; };
+  assert.deepEqual(session.request('first question'), { sent: true });
+  session.busy = true;
+  assert.deepEqual(session.request('automatic move comment', { ifIdle: true }), { sent: false, reason: 'busy' });
+  assert.deepEqual(session.request('[App] set the current board'), { sent: true });
+  assert.equal(typed, 2);
+  assert.deepEqual(session.chatMessages.filter(m => m.role === 'user').map(m => m.text), ['first question', '(App) set the current board']);
+});
+
+test('a request is not logged as sent if startup returns without a running process', () => {
+  const session = new terminal.CoachSession({ userId: USER, port: {}, mcpScript: MCP_SCRIPT });
+  session.start = () => { session.state = 'running'; session.proc = null; };
+  assert.deepEqual(session.request('question'), { sent: false, started: true });
+  assert.deepEqual(session.chatMessages, []);
+});
+
+test('startTraining transcript says the startup prompt was sent, not that a response already began', async () => {
+  const session = new terminal.CoachSession({ userId: USER, port: {}, mcpScript: MCP_SCRIPT });
+  session.state = 'running';
+  session.proc = {};
+  session.firstPrompt = 'hello coach';
+  session.type = () => true;
+  const result = await session.startTraining();
+  assert.deepEqual(result, { sent: true });
+  assert.equal(session.chatMessages.at(-1)?.text, 'Sent the startup prompt to the coach.');
+  session.kill();
+});
+
 test('the MCP bridge checks the Host header (DNS rebinding) and answers nothing else', async () => {
   assert.equal((await http('/', { host: `evil.example:${PORT}` })).status, 403);
   assert.equal((await http('/', { host: `127.0.0.1.evil.example:${PORT}` })).status, 403);
@@ -148,7 +260,7 @@ test('a page connects: welcome, the coach starts with the fake program, tools li
   assert.equal(welcome.settings.provider, 'claude-code');
   assert.equal(welcome.home, home);
   await waitMsg(ws, m => m.t === 'status' && m.state === 'running');
-  await waitTerm(ws, /tools: 29/);
+  await waitTerm(ws, /tools: 38/);
   const mcpJson = JSON.parse(readFileSync(join(home, 'coach-workspace', USER, 'claude-code', 'mcp.json'), 'utf8'));
   const server = mcpJson.mcpServers.plymentor;
   token = server.env.PLYMENTOR_TOKEN;
@@ -173,7 +285,10 @@ test('the coach’s tool calls go to the page; the notes stay with the host', as
   // the bridge itself, with the secret
   const auth = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
   const list = JSON.parse((await http('/agent/tools', { headers: auth })).body);
-  assert.equal(list.tools.length, 29);
+  assert.equal(list.tools.length, 38);
+  const replyRes = JSON.parse((await http('/agent/tools/coach_reply', { method: 'POST', headers: auth, body: JSON.stringify({ arguments: { markdown: '**Test** reply' } }) })).body);
+  assert.equal(replyRes.isError, false);
+  await waitMsg(ws, m => m.t === 'chat' && m.message?.role === 'assistant' && m.message?.text === '**Test** reply');
   const bad = JSON.parse((await http('/agent/tools/analyze_position', { method: 'POST', headers: auth, body: JSON.stringify({ arguments: { fen: 1 } }) })).body);
   assert.equal(bad.isError, true, 'invalid input never reaches the page');
   const unknown = JSON.parse((await http('/agent/tools/rm_rf', { method: 'POST', headers: auth, body: '{}' })).body);
@@ -291,6 +406,16 @@ test('store: settings and notes per profile, ids checked', () => {
 });
 
 const WIN = process.platform === 'win32';
+test('another model: the address of its server and its key are kept in the settings, checked', () => {
+  const id = '33333333-2222-4333-8444-555555555555';
+  const s = store.updateSettings(id, { provider: 'other', models: { other: 'qwen3.5:27b' }, server: { url: ' http://localhost:11434 ', key: 'sk-or-v1-abc' } });
+  assert.deepEqual([s.provider, s.models.other, s.server], ['other', 'qwen3.5:27b', { url: 'http://localhost:11434', key: 'sk-or-v1-abc' }]);
+  assert.throws(() => store.updateSettings(id, { server: { url: 'file:///C:/Windows' } }), /starts with http/);
+  assert.throws(() => store.updateSettings(id, { server: { url: 'http://local host' } }), /starts with http/);
+  assert.throws(() => store.updateSettings(id, { server: { key: 'two words' } }), /without spaces/);
+  assert.deepEqual(store.readSettings(id).server, { url: 'http://localhost:11434', key: 'sk-or-v1-abc' }, 'a refused change is not saved');
+  assert.equal(store.updateSettings(id, { server: { url: '' } }).server.url, '', 'emptied');
+});
 
 test('the coach programs are found where the official installers put them', () => {
   const KEYS = ['PATH', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME', 'NVM_DIR', 'ProgramFiles', 'PLYMENTOR_CLAUDE_PATH'];
@@ -305,7 +430,7 @@ test('the coach programs are found where the official installers put them', () =
     process.env.NVM_DIR = join(fake, 'home', '.nvm');
     process.env.ProgramFiles = join(fake, 'programs');
     delete process.env.PLYMENTOR_CLAUDE_PATH;
-    for (const id of ['claude-code', 'codex', 'gemini']) assert.equal(cli.findCli(id), null, `${id}: nothing installed`);
+    for (const id of ['claude-code', 'codex', 'gemini', 'other']) assert.equal(cli.findCli(id), null, `${id}: nothing installed`);
     const place = (...parts) => {
       mkdirSync(join(...parts.slice(0, -1)), { recursive: true });
       writeFileSync(join(...parts), '');
@@ -330,6 +455,7 @@ test('the coach programs are found where the official installers put them', () =
     // (on Linux ~/.local/bin is searched like the PATH: a menu-started app's PATH may not have it)
     const where = WIN ? 'known' : 'path';
     assert.deepEqual(cli.findCli('claude-code'), { kind: 'exe', file: claude, source: where });
+    assert.deepEqual(cli.findCli('other'), { kind: 'exe', file: claude, source: where }, 'another model runs the same Claude Code');
     assert.deepEqual(cli.findCli('codex'), { kind: 'exe', file: codex, source: where });
     assert.deepEqual(cli.findCli('gemini'), { kind: 'exe', file: agy, source: where });
     if (!WIN) {
@@ -370,6 +496,64 @@ test('the installers are the vendors’ official ones', () => {
   assert.equal(cli.PROVIDERS['claude-code'].installer.unix, 'curl -fsSL https://claude.ai/install.sh | bash');
   assert.equal(cli.PROVIDERS.codex.installer.unix, 'curl -fsSL https://chatgpt.com/codex/install.sh | sh');
   assert.equal(cli.PROVIDERS.gemini.installer.unix, 'curl -fsSL https://antigravity.google/cli/install.sh | bash');
+  assert.equal(cli.PROVIDERS.other.installer.win, 'irm https://claude.ai/install.ps1 | iex');
+});
+
+test('another model: Claude Code in a folder of its own, sent to the student’s server with its key and model only', () => {
+  const user = '22222222-2222-4333-8444-555555555555';
+  const opts = { userId: user, port: 4321, token: 'a'.repeat(48), instructions: '# test', mcpScript: MCP_SCRIPT };
+  const local = { url: 'http://localhost:11434', key: '' };
+  process.env.ANTHROPIC_BASE_URL = 'https://elsewhere.example';
+  process.env.ANTHROPIC_API_KEY = 'sk-test';
+  try {
+    assert.throws(() => cli.launchCommand('other', { ...opts, model: 'qwen3.5' }), /model server/);
+    assert.throws(() => cli.launchCommand('other', { ...opts, model: '', server: local }), /model server/);
+    const r = cli.launchCommand('other', { ...opts, model: 'qwen3.5', server: local });
+    const at = flag => r.args[r.args.indexOf(flag) + 1];
+    assert.deepEqual([at('--model'), at('--allowedTools'), at('--tools')], ['qwen3.5', 'mcp__plymentor', '']);
+    assert.match(r.cwd, /other-model$/);
+    assert.deepEqual(
+      [r.env.ANTHROPIC_BASE_URL, r.env.ANTHROPIC_AUTH_TOKEN, r.env.ANTHROPIC_API_KEY, r.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, r.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC],
+      ['http://localhost:11434', 'plymentor', undefined, 'qwen3.5', '1'],
+    );
+    assert.equal(cli.launchCommand('other', { ...opts, model: 'kimi-k2', server: { url: 'https://api.example.com/anthropic', key: 'sk-abc' } }).env.ANTHROPIC_AUTH_TOKEN, 'sk-abc');
+    // the subscription's Claude Code keeps the student's own environment, as before
+    assert.equal(cli.launchCommand('claude-code', { ...opts, model: '' }).env.ANTHROPIC_BASE_URL, 'https://elsewhere.example');
+  } finally {
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_API_KEY;
+  }
+});
+
+test('a coach on Ollama: a model run with too short a context is told to the student; other servers are asked nothing', async () => {
+  // a stand-in for Ollama's /api/ps (the models it runs, each with the context it gave it)
+  let models = [];
+  const ollama = createServer((req, res) => {
+    if (req.url !== '/api/ps') return res.writeHead(404).end();
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ models }));
+  });
+  await new Promise(r => ollama.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${ollama.address().port}`;
+  try {
+    models = [{ name: 'qwen3:8b', model: 'qwen3:8b', context_length: 4096 }];
+    assert.match(await terminal.contextNotice(base), /qwen3:8b\) with a context of only 4,096 tokens .* 64k or more .*OLLAMA_CONTEXT_LENGTH=64000/);
+    assert.match(await terminal.contextNotice(`${base}/v1/`), /4,096 tokens/, 'an address with a path: the server is asked');
+    models = [{ name: 'qwen3:8b', context_length: 65536 }];
+    assert.equal(await terminal.contextNotice(base), null, 'context enough');
+    models = [];
+    assert.equal(await terminal.contextNotice(base), null, 'no model loaded');
+    assert.equal(await terminal.contextNotice(`http://127.0.0.1:1/`, { timeout: 500 }), null, 'no server');
+  } finally {
+    ollama.close();
+  }
+  // a provider's server (not Ollama's port, not this computer): nothing asked
+  const asked = [];
+  const get = url => (asked.push(String(url)), Promise.reject(new Error('asked')));
+  assert.equal(await terminal.contextNotice('https://api.example.com/anthropic', { get }), null);
+  assert.equal(await terminal.contextNotice('not a url', { get }), null);
+  assert.deepEqual(asked, []);
+  await terminal.contextNotice('http://192.168.1.20:11434', { get });
+  assert.deepEqual(asked, ['http://192.168.1.20:11434/api/ps'], "Ollama's port on another computer is asked");
 });
 
 test('Linux: the installer is fetched with curl, or wget when there is no curl, and stops when that fails', { skip: WIN }, async () => {
@@ -440,7 +624,8 @@ test('each coach starts with the plymentor MCP server and only its tools', () =>
     assert.match(codex, /mcp_servers\.plymentor\.command=/);
     assert.match(codex, /mcp_servers\.plymentor\.env\.PLYMENTOR_TOKEN="a{48}"/);
     assert.match(codex, /-s read-only/);
-    assert.match(codex, /-a untrusted/, 'Codex asks before commands');
+    assert.match(codex, /-c approval_policy="never"/, 'nothing but the chess tools');
+    assert.match(codex, /-c features\.shell_tool=false/, 'Codex has no commands');
     const agy = cli.launchCommand('gemini', opts);
     const agyHome = agy.env.USERPROFILE;
     assert.ok(JSON.parse(readFileSync(join(agyHome, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers.plymentor);

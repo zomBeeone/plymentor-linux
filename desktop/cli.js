@@ -1,6 +1,8 @@
-// The coaches: Claude Code, OpenAI Codex (ChatGPT) and Google's Antigravity CLI (Gemini). Finds or installs them,
-// prepares the session workspace (standing instructions + the plymentor MCP server) and builds the launch command.
-// They run with the student's own login (subscription), exactly as when started in a terminal.
+// The coaches: Claude Code, OpenAI Codex (ChatGPT) and Google's Antigravity CLI (Gemini), and "another model" —
+// Claude Code pointed at a model server the student chooses (a model on their computer with Ollama, or a provider
+// with an Anthropic-compatible address). Finds or installs them, prepares the session workspace (standing
+// instructions + the plymentor MCP server) and builds the launch command. They run with the student's own login
+// (subscription), exactly as when started in a terminal — "another model" with the server's address and key instead.
 //
 // Each one is installed with its vendor's own installer (a PowerShell script on Windows, a shell script on Linux, that
 // downloads the program and checks its checksum), so the app needs no Node.js or npm. A copy that is a JavaScript file
@@ -36,6 +38,7 @@ export const PROVIDERS = {
     bin: 'claude',
     env: 'PLYMENTOR_CLAUDE_PATH',
     account: 'your Claude Pro or Max subscription',
+    harness: true,
     installer: { win: 'irm https://claude.ai/install.ps1 | iex', unix: 'curl -fsSL https://claude.ai/install.sh | bash' },
   },
   codex: {
@@ -46,6 +49,7 @@ export const PROVIDERS = {
     bin: 'codex',
     env: 'PLYMENTOR_CODEX_PATH',
     account: 'your ChatGPT Plus or Pro subscription',
+    harness: true,
     installer: { win: 'irm https://chatgpt.com/codex/install.ps1 | iex', unix: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh' },
     installerEnv: { CODEX_NON_INTERACTIVE: '1' }, // no "Start Codex now?" question
   },
@@ -58,8 +62,23 @@ export const PROVIDERS = {
     env: 'PLYMENTOR_AGY_PATH',
     account: 'your Google account',
     workspace: 'antigravity',
+    harness: true,
     installer: { win: 'irm https://antigravity.google/cli/install.ps1 | iex', unix: 'curl -fsSL https://antigravity.google/cli/install.sh | bash' },
     update: ['update'],
+  },
+  // Claude Code itself (`via`), in a workspace of its own, talking to the model server in the settings (`server`)
+  other: {
+    label: 'Claude Code',
+    name: 'your coach',
+    product: 'your model',
+    via: 'claude-code',
+    npm: '@anthropic-ai/claude-code',
+    bin: 'claude',
+    env: 'PLYMENTOR_CLAUDE_PATH',
+    account: 'the model server you chose',
+    workspace: 'other-model',
+    harness: true,
+    installer: { win: 'irm https://claude.ai/install.ps1 | iex', unix: 'curl -fsSL https://claude.ai/install.sh | bash' },
   },
 };
 
@@ -111,6 +130,7 @@ function newestFirst(a, b) {
 
 /** Where the vendors' installers (and editor extensions) put the programs. */
 function knownLocations(id) {
+  id = PROVIDERS[id]?.via || id;
   const home = homedir();
   const local = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
   const out = [];
@@ -402,6 +422,8 @@ export function cliEnv(provider) {
   for (const k of Object.keys(env))
     if (k === 'CLAUDECODE' || k.startsWith('CLAUDE_CODE_') || k.startsWith('PLYMENTOR_') || k.startsWith('CHESS_COACH_') || k === 'ELECTRON_RUN_AS_NODE' || k === 'ELECTRON_NO_ATTACH_CONSOLE') delete env[k];
   if (provider === 'claude-code') delete env.ANTHROPIC_API_KEY; // use the subscription login, never bill the API key
+  // another model: only the server in the settings (launchCommand), never one or a key of the user's environment
+  if (PROVIDERS[provider]?.via === 'claude-code') for (const k of Object.keys(env)) if (k.startsWith('ANTHROPIC_')) delete env[k];
   delete env.NO_COLOR;
   if (!WIN) {
     // Electron keeps the desktop's own name here (and may change XDG_CURRENT_DESKTOP): xdg-open, which opens the
@@ -438,6 +460,24 @@ const AGY_PERMISSIONS = {
   deny: ['command(*)', 'unsandboxed(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)'],
 };
 
+// Codex for the coach session: only the chess tools. Codex 0.149 retired the approval policy "untrusted" (it asked before
+// every command), and "on-request" runs what its sandbox allows without asking — reading the student's files, which a
+// crafted game could talk the model into. So the coach gets no commands, pictures from the disk, web, plugins, connected
+// apps or agents at all, and whatever would still need a yes (a file change, another MCP server's tool) is refused:
+// "never" asks nobody and allows nothing more. The chess tools are approved by name (launchCommand).
+const CODEX_ONLY_CHESS = [
+  '-s',
+  'read-only',
+  '-c',
+  'approval_policy="never"',
+  ...['shell_tool', 'view_image', 'multi_agent', 'multi_agent_v2', 'apps', 'plugins', 'image_generation', 'browser_use', 'computer_use'].flatMap(f => ['-c', `features.${f}=false`]),
+  '-c',
+  'web_search="disabled"',
+];
+// OpenAI's models go by small letters ("gpt-6-luna"); Codex shows them as "GPT-6-Luna", and refuses that as a name.
+// Other names (a provider of the student's own config) stay as typed.
+const codexModel = model => (/^gpt-/i.test(model) ? model.toLowerCase() : model);
+
 function readJsonFile(file) {
   try {
     return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
@@ -450,13 +490,14 @@ function readJsonFile(file) {
  * Writes the workspace of a profile's session and returns the launch command. The first message is not passed on
  * the command line: the CLIs connect MCP servers in the background and would answer it before the chess tools are
  * there, so the terminal types it once the coach has listed the tools.
- * opts: { userId, port, token, instructions, model, mcpScript }
+ * opts: { userId, port, token, instructions, model, mcpScript, server } — server: another model's { url, key }
  */
-export function launchCommand(id, { userId, port, token, instructions, model, mcpScript }) {
+export function launchCommand(id, { userId, port, token, instructions, model, mcpScript, server }) {
   const p = PROVIDERS[id];
   const cli = findCli(id);
   if (!cli) return null;
   if (!isAccountId(userId)) throw new Error('Invalid profile id');
+  if (p.via && (!server?.url || !model)) throw new Error('set the address of your model server and the model’s name in Settings (Your coach) first.');
   const base = join(WORKSPACES, userId);
   const dir = join(base, p.workspace || id);
   mkdirSync(dir, { recursive: true });
@@ -466,7 +507,7 @@ export function launchCommand(id, { userId, port, token, instructions, model, mc
   const mcp = { command: process.execPath, args: [mcpScript], env: { PLYMENTOR_URL: `http://127.0.0.1:${port}`, PLYMENTOR_TOKEN: token, ...NODE_ENV, ...appImageLibs } };
   let args;
   let env = cliEnv(id);
-  if (id === 'claude-code') {
+  if (id === 'claude-code' || p.via === 'claude-code') {
     writeFileSync(join(dir, 'coach-instructions.md'), instructions);
     writeFileSync(join(dir, 'mcp.json'), JSON.stringify({ mcpServers: { [MCP_NAME]: { type: 'stdio', ...mcp } } }, null, 2));
     args = [
@@ -483,18 +524,26 @@ export function launchCommand(id, { userId, port, token, instructions, model, mc
       '--name',
       'Plymentor',
     ];
+    if (p.via) {
+      // Another model: Claude Code sends its requests to the student's server with the key (any word for a server on
+      // this computer); the model answers whatever Claude Code would ask a Claude model, and it talks to no one else.
+      env = {
+        ...env,
+        ANTHROPIC_BASE_URL: server.url,
+        ANTHROPIC_AUTH_TOKEN: server.key || 'plymentor',
+        ANTHROPIC_DEFAULT_OPUS_MODEL: model,
+        ANTHROPIC_DEFAULT_SONNET_MODEL: model,
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      };
+    }
   } else if (id === 'codex') {
     writeFileSync(join(dir, 'AGENTS.md'), instructions);
     const key = `mcp_servers.${MCP_NAME.replace('-', '_')}`;
     const toml = v => JSON.stringify(v); // JSON strings and arrays of strings are valid TOML
     args = [
       '--no-alt-screen', // inline mode: the conversation stays in the scrollback
-      '-s',
-      'read-only',
-      // Codex asks the student before any command but the simplest read-only ones ("on-request" let the model run
-      // commands on its own; a crafted game could talk it into one). The chess tools need no approval (below).
-      '-a',
-      'untrusted',
+      ...CODEX_ONLY_CHESS,
       '-c',
       `${key}.command=${toml(mcp.command)}`,
       '-c',
@@ -506,7 +555,7 @@ export function launchCommand(id, { userId, port, token, instructions, model, mc
       `${key}.tool_timeout_sec=300`,
       '-c',
       `${key}.default_tools_approval_mode="approve"`,
-      ...(model ? ['-m', model] : []),
+      ...(model ? ['-m', codexModel(model)] : []),
     ];
   } else {
     // Antigravity CLI: the instructions in the workspace (AGENTS.md); the MCP server, the permissions and display

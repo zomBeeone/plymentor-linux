@@ -1,27 +1,45 @@
-// The coach's tools that run in the Plymentor window: Stockfish, chess logic, and the student's games.
+// The coach's tools that run in the Plymentor window: Stockfish, Maia, chess logic, and the student's games.
 // The coach (a CLI on the student's computer) calls them through its MCP server and the app's coach host:
 // mcp.cjs -> coach host (main process) -> page -> this worker. Definitions and input validation are shared with the
 // coach host (shared/tools.js). The notes about the student (get/update_player_memory) are answered by the host itself.
 import { getSettings } from '../settings.js';
-import { run, get, now, json } from '../db.js';
-import { posFromFen, fenOf, keyOf, parseMove, playLine, formatLine, moveLabel, moveFromUci, legalMoves, uciOf, initialPos, ChessError, INITIAL_FEN } from '../chess/core.js';
+import { run, get, tx, now, json } from '../db.js';
+import { posFromFen, fenOf, keyOf, parseMove, playLine, formatLine, moveLabel, moveFromUci, legalMoves, uciOf, ucisToSans, squareName, initialPos, outcomeText, ChessError, INITIAL_FEN } from '../chess/core.js';
 import { describePosition } from '../chess/features.js';
-import { evaluate, describeEval, evaluateMove, describeMoveEval } from '../engine/pool.js';
+import { evaluate, describeEval, evaluateMove, describeMoveEval, PLAY_LEVELS } from '../engine/pool.js';
+import { maiaPredict, describeMaia, studentRating } from '../engine/maia.js';
 import { lookup, bookMoves, bookPathTo, search as searchOpenings } from '../chess/openings.js';
 import { explorer, listGames, getGame, gameSummary, studentColor, myNames, allGameIds } from '../games.js';
 import { playerStats, describeStats } from '../analysis/stats.js';
 import { jobs } from '../analysis/batch.js';
 import { lichessExplorer } from '../online.js';
 import { formatScore } from '../chess/evalmath.js';
-import { addLineToRepertoire, removeFromRepertoire, repertoire, repertoireLines, repertoireStats } from '../training.js';
+import {
+  addLineToRepertoire,
+  removeFromRepertoire,
+  repertoire,
+  repertoireLines,
+  repertoireStats,
+  repertoireGroups,
+  findRepertoireGroup,
+  createRepertoireGroup,
+  renameRepertoireGroup,
+  deleteRepertoireGroup,
+  otherRepertoireMoves,
+  groupMoves,
+} from '../training.js';
 import { createReport } from '../reports.js';
 import { describeAppState, ENGINE_SCREENS } from './state.js';
 import { toolDef, validate, HOST_TOOLS, SCREENS, ENGINE_LABELS } from '../../../../shared/tools.js';
+import { untrustedText } from '../../../../shared/untrusted.js';
 
 export class ToolError extends Error {}
 
 const sideName = c => (c === 'white' ? 'White' : 'Black');
 const resolveFen = fen => (!fen || fen === 'startpos' ? INITIAL_FEN : fen);
+// (Maia's ratings on the student's screens: 600, 700 … 2600, as its panel and the new-game dialog offer them)
+const maiaShown = r => Math.max(600, Math.min(2600, Math.round(r / 100) * 100));
+const SPEAK_MAX = 100_000; // (characters a speak call says: an hour and more of a voice)
 
 function safePos(fen) {
   try {
@@ -42,29 +60,162 @@ function reportText(markdown) {
 }
 
 /**
- * The line on the student's board (the moves from the initial position, as the window reports them) when the position
- * `key` is the one they are looking at or comes one or two moves after it: playLine steps, or null.
+ * The line on the student's board, as the window reports it: the positions from where it starts (the initial
+ * position, one set up, an exercise's) to the one they see, and its moves; `standard` when it starts from the initial
+ * position. Null when their screen shows no board.
  */
-function pathOnBoard(screen, key) {
+function boardLine(screen) {
   const c = screen?.context;
-  if (!c || c.startFen || !Array.isArray(c.ucis) || c.ucis.length > 300) return null;
-  const here = playLine(INITIAL_FEN, c.ucis);
-  if (here.error) return null;
-  if (keyOf(here.pos) === key) return here.steps;
-  const on = ucis => playLine(INITIAL_FEN, [...c.ucis, ...ucis]).steps;
-  for (const m1 of legalMoves(here.pos)) {
-    const p1 = here.pos.clone();
+  if (!c || (!Array.isArray(c.ucis) && !c.fen)) return null;
+  const ucis = Array.isArray(c.ucis) ? c.ucis : [];
+  if (ucis.length > 300) return null;
+  const start = c.startFen || (c.ucis ? INITIAL_FEN : c.fen);
+  let pos;
+  try {
+    pos = posFromFen(start);
+  } catch {
+    return null;
+  }
+  const positions = [pos.clone()];
+  for (const uci of ucis) {
+    const m = moveFromUci(pos, uci);
+    if (!m) return null;
+    pos.play(m);
+    positions.push(pos.clone());
+  }
+  return { positions, ucis, standard: start === INITIAL_FEN || keyOf(positions[0]) === keyOf(initialPos()) };
+}
+
+const PIECE_SETS = ['white', 'pawn', 'knight', 'bishop', 'rook', 'queen', 'king'];
+/** The squares where two positions' boards differ: a piece there or not, its kind or its colour. */
+function squaresApart(a, b) {
+  let d = a.board.occupied.xor(b.board.occupied);
+  for (const k of PIECE_SETS) d = d.union(a.board[k].xor(b.board[k]));
+  return d;
+}
+/** The same pieces on the same squares, the same side to move (castling rights and the clocks aside). */
+const sameBoard = (a, b) => a.turn === b.turn && a.board.occupied.equals(b.board.occupied) && squaresApart(a, b).isEmpty();
+
+/** The moves (UCI, one or two) that lead from `from` to the board of `to`, or null. */
+function movesTo(from, to) {
+  const count = to.board.occupied.size();
+  const one = from.turn !== to.turn;
+  for (const m1 of legalMoves(from)) {
+    const p1 = from.clone();
     const u1 = uciOf(p1, m1);
     p1.play(m1);
-    if (keyOf(p1) === key) return on([u1]);
+    if (one) {
+      if (sameBoard(p1, to)) return [u1];
+      continue;
+    }
+    const extra = p1.board.occupied.size() - count;
+    if (extra < 0 || extra > 1) continue; // (a move takes one piece at most)
     for (const m2 of legalMoves(p1)) {
       const p2 = p1.clone();
       const u2 = uciOf(p2, m2);
       p2.play(m2);
-      if (keyOf(p2) === key) return on([u1, u2]);
+      if (sameBoard(p2, to)) return [u1, u2];
     }
   }
   return null;
+}
+
+/**
+ * Where a position the coach gives (`pos`) stands to the line on the student's board (boardLine): { at } — it is one
+ * of the line's positions (its index); { from, ucis } — a move or two after one of them (the one they see, or a
+ * variation off an earlier one); { near } — none of these, but a few squares off the position they see or one a move
+ * after it: a move written as a FEN, with a slip (a Black knight written as a White one, a piece left behind). Null for
+ * a position of its own.
+ */
+function fitOnBoard(line, pos) {
+  const { positions } = line;
+  const last = positions.length - 1;
+  for (let i = last; i >= 0; i--) if (sameBoard(positions[i], pos)) return { at: i };
+  const here = movesTo(positions[last], pos);
+  if (here) return { from: last, ucis: here };
+  let closest = last;
+  let fewest = squaresApart(positions[last], pos).size();
+  for (let i = last - 1; i >= 0; i--) {
+    const n = squaresApart(positions[i], pos).size();
+    if (n < fewest) (closest = i), (fewest = n);
+  }
+  if (closest !== last) {
+    const before = movesTo(positions[closest], pos);
+    if (before) return { from: closest, ucis: before };
+  }
+  // a position a move after the one they see, or that one, a few squares off (a move first, as the likelier meaning;
+  // between alike ones, the one whose pieces the FEN has, if in the wrong colour)
+  let near = null;
+  const consider = (p, move) => {
+    const squares = squaresApart(p, pos);
+    const off = squares.size() + (p.turn === pos.turn ? 0 : 1);
+    if (off > NEAR_SQUARES || (near && off > near.off)) return;
+    let unlike = 0;
+    for (const sq of squares) if (p.board.getRole(sq) !== pos.board.getRole(sq)) unlike++;
+    if (!near || off < near.off || unlike < near.unlike) near = { pos: p, move, squares, off, unlike };
+  };
+  for (const m of legalMoves(positions[last])) {
+    const p = positions[last].clone();
+    p.play(m);
+    consider(p, m);
+  }
+  consider(positions[last], null);
+  return near ? { near } : null;
+}
+const NEAR_SQUARES = 3;
+
+/** The coach's error for a FEN a few squares off the student's board (fitOnBoard's `near`). */
+function nearMessage(line, near, pos) {
+  const here = line.positions.at(-1);
+  const san = near.move ? ucisToSans(here, [uciOf(here, near.move)])[0] : null;
+  const what = sq => {
+    const p = near.pos.board.get(sq);
+    const q = pos.board.get(sq);
+    const piece = x => (x ? `${x.color === 'white' ? 'a White' : 'a Black'} ${x.role} (${pieceLetter(x)})` : 'nothing');
+    return `${squareName(sq)} has ${piece(q)} where it should have ${piece(p)}`;
+  };
+  const diffs = [...near.squares].slice(0, 4).map(what);
+  if (near.pos.turn !== pos.turn) diffs.push(`it is ${sideName(near.pos.turn)} to move there, not ${sideName(pos.turn)}`);
+  const colours = [...near.squares].some(sq => near.pos.board.get(sq)?.role && near.pos.board.get(sq)?.role === pos.board.get(sq)?.role);
+  return [
+    `That FEN is not the position on the student's board (${fenOf(here)}) or a legal move or two after it.`,
+    san ? `It is closest to the position after ${san} (${fenOf(near.pos)}): ${diffs.join('; ')}.` : `It is closest to their position: ${diffs.join('; ')}.`,
+    colours ? "In a FEN, White's pieces are capital letters and Black's small ones." : '',
+    `To play a move on their board, use make_move with the move${san ? ` (moves: ["${san}"])` : ''}: no FEN needed. To show a position of your own that is not a move from theirs, call set_board again with new_position: true.`,
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+const pieceLetter = p => (p.role === 'knight' ? 'n' : p.role[0])[p.color === 'white' ? 'toUpperCase' : 'toLowerCase']();
+
+/** Board arrows ("e2e4 g") and highlighted squares as chessground shapes. */
+function shapesOf(arrows, highlights) {
+  const shapes = [];
+  for (const a of arrows) {
+    const m = /^([a-h][1-8])\s*-?\s*([a-h][1-8])?\s*([grby])?/i.exec(a.trim());
+    if (m) shapes.push({ orig: m[1].toLowerCase(), dest: m[2]?.toLowerCase(), brush: { g: 'green', r: 'red', b: 'blue', y: 'yellow' }[(m[3] || 'g').toLowerCase()] });
+  }
+  for (const h of highlights) if (/^[a-h][1-8]$/i.test(h.trim())) shapes.push({ orig: h.trim().toLowerCase(), brush: 'yellow' });
+  return shapes;
+}
+
+/** A repertoire line (its rows from the initial position) with move numbers and the notes on its moves. */
+function repertoireLineText(line) {
+  return line
+    .map((e, i) => {
+      const [, turn, , , , n] = e.fen.split(' ');
+      const note = e.comment ? ` {${e.comment.length > 300 ? `${e.comment.slice(0, 300)}…` : e.comment}}` : '';
+      return `${turn === 'w' ? `${n}. ` : i === 0 ? `${n}... ` : ''}${e.san}${note}`;
+    })
+    .join(' ');
+}
+
+/** A group of the student's repertoire by name, or the error that lists the groups there are. */
+function groupNamed(color, name) {
+  const g = findRepertoireGroup(color, name);
+  if (g) return g;
+  const names = repertoireGroups(color).map(x => `"${x.name}"`);
+  throw new ToolError(`The student's ${color} repertoire has no group called "${name}"${names.length ? `; its groups: ${names.join(', ')}` : ' (it has no groups)'}.`);
 }
 
 /** What the coach reads about a batch analysis (jobs.status). */
@@ -102,6 +253,18 @@ const executors = {
     if (!parsed) throw new ToolError(`"${move}" is not a legal move in ${fenOf(pos)} (${sideName(pos.turn)} to move).`);
     const m = await evaluateMove(fenOf(pos), parsed.uci, { depth: 18, maxTime: 15_000 });
     return `${describeMoveEval(m)}\nFEN after the move: ${m.afterFen}`;
+  },
+
+  async maia_moves({ fen, ratings, opponent_rating, moves = 5 }) {
+    const pos = safePos(fen);
+    const pred = await maiaPredict(fenOf(pos), { ratings, opponent: opponent_rating });
+    if (pred.gameOver) return `Game over: ${pred.gameOver}`;
+    const whose = ratings?.length ? '' : studentRating() ? " (the student's rating, from their settings)" : ' (the student gave no rating in their settings: 1500)';
+    return [
+      `Maia 3 — what human players choose in ${fenOf(pos)}, ${sideName(pos.turn)} to move${whose}:`,
+      describeMaia(pred, moves),
+      "(What people play, not what is best: check the moves with analyze_position or evaluate_move.)",
+    ].join('\n');
   },
 
   async play_moves({ fen, moves }) {
@@ -273,6 +436,61 @@ const executors = {
     return describeStats(playerStats({ names, gameIds: ids }), { moments: 10 });
   },
 
+  async get_account_profile({ provider = 'all' }) {
+    const accounts = getSettings().accounts || {};
+    const keys = provider === 'all' ? ['lichess', 'chesscom'] : [provider];
+    const sections = [];
+    for (const k of keys) {
+      const a = accounts[k];
+      if (!a) continue;
+      const label = k === 'lichess' ? 'Lichess' : 'Chess.com';
+      const lines = [`${label}: ${untrustedText(a.username)}${a.title ? ` (${untrustedText(a.title)})` : ''}`];
+      if (a.url) lines.push(`Profile: ${untrustedText(a.url)}`);
+      if (a.fetchedAt) lines.push(`Last refreshed: ${new Date(a.fetchedAt).toISOString().slice(0, 10)}`);
+      if (Number.isFinite(a.gamesTotal)) lines.push(`Public games total: ${a.gamesTotal}`);
+      if (a.ratings?.length) {
+        const rText = a.ratings
+          .slice(0, 12)
+          .map(r => {
+            let s = `${untrustedText(r.perf)} ${r.rating}`;
+            if (r.best) s += ` (best ${r.best})`;
+            if (r.games) s += ` [${r.games} games${r.win !== undefined ? `: ${r.win}W/${r.loss}L/${r.draw}D` : ''}]`;
+            return s;
+          })
+          .join('; ');
+        lines.push(`Ratings: ${rText}`);
+      } else {
+        lines.push('Ratings: none recorded yet.');
+      }
+      if (a.historySupported) {
+        if (a.ratingHistory?.length) {
+          const hText = a.ratingHistory
+            .slice(0, 10)
+            .filter(s => s.points?.length)
+            .map(s => {
+              const first = s.points[0];
+              const last = s.points[s.points.length - 1];
+              const recent = s.points.slice(-12).map(p => `${p[0]} ${p[1]}`).join(', ');
+              return `${untrustedText(s.perf)}: ${first[1]} (${first[0]}) -> ${last[1]} (${last[0]}) [${s.points.length} pts]; recent points: ${recent}`;
+            })
+            .join('; ');
+          lines.push(hText ? `Rating history: ${hText}` : `Rating history: ${untrustedText(a.historyNote || 'No rating-history points returned.')}`);
+        } else {
+          lines.push(`Rating history: ${untrustedText(a.historyNote || 'No rating-history points returned.')}`);
+        }
+      } else {
+        lines.push(`Rating history: unavailable (${untrustedText(a.historyNote || "Chess.com's Published Data API provides current and best ratings, but no historical rating time-series endpoint.")})`);
+      }
+      sections.push(lines.join('\n'));
+    }
+    if (!sections.length) {
+      return provider === 'all'
+        ? 'No public Lichess or Chess.com accounts are connected in Settings.'
+        : `No public ${provider === 'lichess' ? 'Lichess' : 'Chess.com'} account is connected in Settings.`;
+    }
+    return sections.join('\n\n').slice(0, 6000);
+  },
+
   async analyze_games({ game_ids, limit = 10, depth, reanalyse = false, wait_seconds = 240 }) {
     let ids = game_ids;
     if (!ids?.length) {
@@ -303,13 +521,14 @@ const executors = {
     return describeJob(await jobs.wait(id, wait_seconds * 1000));
   },
 
-  async set_board({ fen, moves_from_start: fromStart, moves = [], arrows = [], highlights = [], caption, orientation, ask_move = false }, ctx) {
+  async set_board({ fen, moves_from_start: fromStart, moves = [], arrows = [], highlights = [], caption, orientation, ask_move = false, new_position = false }, ctx) {
     if (!fen && !fromStart) throw new ToolError('Give the position: fen, or moves_from_start (the moves from the initial position that lead to it).');
     // How the position arises from the initial position, when that is known: the coach's own moves, the line on the
     // student's board, or the opening book. The board shows those moves (the Openings board plays them out).
     let pos;
     let path = null;
     let pathFrom = null;
+    let played = null; // a move or two after a position of the student's line: the board plays them there
     if (fromStart) {
       const r = playLine(INITIAL_FEN, fromStart);
       if (r.error) throw new ToolError(`moves_from_start: ${r.error}`);
@@ -318,12 +537,24 @@ const executors = {
       pos = r.pos;
       path = r.steps;
       pathFrom = 'moves';
-    } else pos = safePos(fen);
-    const start = fenOf(pos);
-    if (!path) {
-      path = pathOnBoard(ctx.screen, keyOf(pos));
-      if (path) pathFrom = 'board';
+    } else {
+      pos = safePos(fen);
+      // A FEN that is a move or two from the student's board is taken as those moves — the board keeps its game and
+      // side —, and one a few squares off it is refused: a move the coach wrote as a FEN with a slip.
+      const board = new_position ? null : boardLine(ctx.screen);
+      const fit = board && fitOnBoard(board, pos);
+      if (fit?.near) throw new ToolError(nearMessage(board, fit.near, pos));
+      if (fit?.ucis) {
+        const r = playLine(fenOf(board.positions[fit.from]), fit.ucis);
+        played = { from: fenOf(board.positions[fit.from]), ucis: r.steps.map(s => s.uci) };
+        pos = r.pos; // (its castling rights and en passant square as the moves make them)
+      } else if (fit) pos = board.positions[fit.at];
+      if (fit && board.standard) {
+        path = playLine(INITIAL_FEN, [...board.ucis.slice(0, fit.ucis ? fit.from : fit.at), ...(played?.ucis || [])]).steps;
+        pathFrom = 'board';
+      }
     }
+    const start = fenOf(pos);
     if (!path) {
       const ucis = bookPathTo(keyOf(pos));
       if (ucis) {
@@ -337,20 +568,15 @@ const executors = {
       if (r.error) throw new ToolError(r.error);
       line = r.steps.map(s => ({ san: s.san, uci: s.uci, fen: s.fen }));
     }
-    const shapes = [];
-    for (const a of arrows) {
-      const m = /^([a-h][1-8])\s*-?\s*([a-h][1-8])?\s*([grby])?/i.exec(a.trim());
-      if (m) shapes.push({ orig: m[1].toLowerCase(), dest: m[2]?.toLowerCase(), brush: { g: 'green', r: 'red', b: 'blue', y: 'yellow' }[(m[3] || 'g').toLowerCase()] });
-    }
-    for (const h of highlights) if (/^[a-h][1-8]$/i.test(h.trim())) shapes.push({ orig: h.trim().toLowerCase(), brush: 'yellow' });
     ctx.emit({
       type: 'ui',
       action: 'set_board',
       fen: start,
       path: path ? path.map(s => ({ uci: s.uci, san: s.san })) : null,
       pathFrom,
+      played,
       line,
-      shapes,
+      shapes: shapesOf(arrows, highlights),
       caption: caption ? String(caption).slice(0, 300) : null,
       orientation: orientation || null,
       askMove: ask_move,
@@ -366,6 +592,33 @@ const executors = {
       : `Shown on the student's board${line.length ? ` with a ${line.length}-move line to step through` : ''}.${how}`;
   },
 
+  async make_move({ moves, arrows = [], highlights = [], caption, ask_move = false }, ctx) {
+    if (ctx.screen?.view === 'play')
+      throw new ToolError(`The student is playing a game against ${ctx.screen.context?.play?.opponent === 'maia' ? 'Maia' : 'Stockfish'}, which makes the other side's moves. To show them something else, use set_board (it asks them to pause their game).`);
+    const board = boardLine(ctx.screen);
+    if (!board) throw new ToolError("The student's screen shows no board to play on: put the position there with set_board first.");
+    const from = board.positions.at(-1);
+    const r = playLine(fenOf(from), moves);
+    if (r.error) throw new ToolError(`${r.error}. make_move plays from the position on the student's board (get_board_state shows it).`);
+    const played = { from: fenOf(from), ucis: r.steps.map(s => s.uci) };
+    const path = board.standard ? playLine(INITIAL_FEN, [...board.ucis, ...played.ucis]).steps : null;
+    ctx.emit({
+      type: 'ui',
+      action: 'set_board',
+      fen: r.fen,
+      path: path ? path.map(s => ({ uci: s.uci, san: s.san })) : null,
+      pathFrom: path ? 'board' : null,
+      played,
+      line: [],
+      shapes: shapesOf(arrows, highlights),
+      caption: caption ? String(caption).slice(0, 300) : null,
+      orientation: null,
+      askMove: ask_move,
+    });
+    const end = r.pos.isCheckmate() ? ', checkmate' : r.pos.isStalemate() ? ', stalemate' : '';
+    return `Played ${formatLine(from, r.steps.map(s => s.san))} on the student's board (${sideName(r.pos.turn)} to move${end}).${ask_move ? ' They will answer by playing a move; end your turn now and wait for it.' : ''}`;
+  },
+
   async switch_screen({ screen, tab }, ctx) {
     const s = SCREENS[screen];
     if (tab && !s.tabs.includes(tab)) throw new ToolError(s.tabs.length ? `The ${s.label} screen has the tabs ${s.tabs.join(', ')}, not ${tab}.` : `The ${s.label} screen has no tabs.`);
@@ -375,19 +628,46 @@ const executors = {
     return `Switched the app to the ${s.label} screen${t ? ` (${t} tab)` : ''}.${seen ? '' : ' Your panel is not shown there: the student reads your messages again on the Board, Openings (coach tab), Reports or Train screen — switch back when you are done there.'}`;
   },
 
-  async set_engine({ on, screen }, ctx) {
+  async set_engine({ on, screen, engine = 'stockfish', rating }, ctx) {
     const view = ctx.screen?.view;
     const here = ENGINE_SCREENS[view];
     const screens = screen === 'both' || (!screen && !here) ? ['board', 'openings'] : [screen || here];
-    ctx.emit({ type: 'ui', action: 'set_engine', screens, on });
+    const maia = engine === 'maia';
+    const shown = maia && rating !== undefined ? maiaShown(rating) : undefined;
+    // (Stockfish's switches as before; Maia's with its name, and its rating when one is given)
+    ctx.emit(maia ? { type: 'ui', action: 'set_engine', engine: 'maia', screens, on, ...(shown !== undefined && { rating: shown }) } : { type: 'ui', action: 'set_engine', screens, on });
     const state = on ? 'on' : 'off';
     const where = `the ${screens.map(s => ENGINE_LABELS[s]).join(' and ')} screen${screens.length > 1 ? 's' : ''}`;
+    if (maia) {
+      const before = ctx.screen?.maia;
+      const r = shown ?? ctx.screen?.maiaRating ?? studentRating() ?? 1500;
+      const already = before && screens.every(s => before[s] === on) && (!on || shown === undefined || shown === ctx.screen?.maiaRating);
+      // (where the student turned Maia's arrows off: its moves in the panel without them)
+      const plain = on ? screens.filter(s => ctx.screen?.maiaArrows?.[s] === false) : [];
+      const L = [
+        already
+          ? `The student's live Maia on ${where} was already ${state}${on ? ` (at ${r})` : ''}.`
+          : on
+            ? `Switched on the student's live Maia on ${where}: under Stockfish's lines they see the moves players rated ${r} choose in the position on the board, with their share, ${plain.length === screens.length ? 'but no arrows on the board (they turned Maia’s arrows off)' : 'and orange arrows on the board for the likeliest'}.`
+            : `Switched off the student's live Maia on ${where}: they no longer see the moves players choose there; your own maia_moves works as always.`,
+      ];
+      if (shown !== undefined && !on) L.push(`Its rating is ${shown} now, for when it is on again.`);
+      if (plain.length && (already || plain.length < screens.length)) L.push(`The student has turned Maia’s arrows off on the ${plain.map(s => ENGINE_LABELS[s]).join(' and ')} screen${plain.length > 1 ? 's' : ''}: they see its moves in the panel, with no arrows on the board there.`);
+      if (on && screens.includes(here) && view === 'play') L.push('It stays hidden while their training game is on the board, and shows when they leave the game.');
+      if (on && screens.includes(here) && view === 'drill') L.push('It stays hidden during the repertoire drill they are doing.');
+      return L.join(' ');
+    }
     const before = ctx.screen?.engines;
+    const already = before && screens.every(s => before[s] === on);
+    // (where the student turned its best-move arrow off: its lines without the arrow)
+    const plain = on ? screens.filter(s => ctx.screen?.engineArrows?.[s] === false) : [];
+    const sees = plain.length === screens.length ? 'they see its evaluation bar and engine lines there, but no best-move arrow (they turned it off)' : 'they see its evaluation bar, engine lines and best-move arrow there';
     const L = [
-      before && screens.every(s => before[s] === on)
+      already
         ? `The student's live Stockfish analysis on ${where} was already ${state}.`
-        : `Switched ${state} the student's live Stockfish analysis on ${where}: ${on ? 'they see its evaluation bar, engine lines and best-move arrow there' : 'they see no evaluation bar, engine lines or best-move arrow there; your own Stockfish tools work as always'}.`,
+        : `Switched ${state} the student's live Stockfish analysis on ${where}: ${on ? sees : 'they see no evaluation bar, engine lines or best-move arrow there; your own Stockfish tools work as always'}.`,
     ];
+    if (plain.length && (already || plain.length < screens.length)) L.push(`The student has turned its best-move arrow off on the ${plain.map(s => ENGINE_LABELS[s]).join(' and ')} screen${plain.length > 1 ? 's' : ''}: they see its lines there, but no arrow on the board.`);
     if (on && screens.includes(here) && view === 'play') L.push('It stays hidden while their training game is on the board, and shows when they leave the game.');
     if (on && screens.includes(here) && view === 'drill') L.push('It stays hidden during the repertoire drill they are doing.');
     return L.join(' ');
@@ -415,50 +695,162 @@ const executors = {
     return `Exercise saved to the training deck (id ${id}). Solution: ${formatLine(pos, r.steps.map(s => s.san))}.`;
   },
 
-  async get_repertoire({ color }) {
+  async get_repertoire({ color, group }) {
     const st = repertoireStats(color);
-    if (!st.moves) return `The student's ${color} repertoire is empty.`;
-    const { lines, truncated } = repertoireLines(color);
-    const L = [`The student's ${color} repertoire: ${st.moves} moves, ${st.studentMoves} of them ${color}'s (${st.due} due for review). Its lines from the initial position:`];
-    for (const line of lines)
+    const entries = repertoire(color);
+    const groups = repertoireGroups(color, entries);
+    const only = group === undefined ? null : groups.find(g => g.id === groupNamed(color, group).id);
+    if (!st.moves && !groups.length) return `The student's ${color} repertoire is empty.`;
+    const L = [];
+    let room = 80; // lines listed in all
+    const list = moves => {
+      if (!moves.length) return void L.push('(no lines yet)');
+      if (room <= 0) return void L.push('(lines not listed: the list is long enough)');
+      const { lines, truncated } = repertoireLines(color, room, moves);
+      room -= lines.length;
+      for (const line of lines) L.push(`- ${repertoireLineText(line)}`);
+      if (truncated) L.push(`(and more lines: only the first ${lines.length} are listed)`);
+    };
+    const counts = g => `${g.moves} move${g.moves === 1 ? '' : 's'}, ${g.studentMoves} of them ${color}'s, ${g.due} due`;
+    // (each group's lines with its own notes; the lines in no group with the moves' notes outside the groups)
+    const inGroup = g => groupMoves(entries, g.id);
+    if (only) {
+      L.push(`The student's ${color} repertoire, group "${only.name}" (${counts(only)}) — its lines from the initial position:`);
+      list(inGroup(only));
+    } else if (!groups.length) {
+      L.push(`The student's ${color} repertoire: ${st.moves} moves, ${st.studentMoves} of them ${color}'s (${st.due} due for review). Its lines from the initial position:`);
+      list(entries);
+    } else {
       L.push(
-        `- ${line
-          .map((e, i) => {
-            const [, turn, , , , n] = e.fen.split(' ');
-            return `${turn === 'w' ? `${n}. ` : i === 0 ? `${n}... ` : ''}${e.san}${e.comment ? ` {${e.comment}}` : ''}`;
-          })
-          .join(' ')}`,
+        `The student's ${color} repertoire: ${st.moves} moves, ${st.studentMoves} of them ${color}'s (${st.due} due for review), in ${groups.length} group${groups.length === 1 ? '' : 's'} — each group's lines from the initial position, then the lines in no group:`,
       );
-    if (truncated) L.push(`(and more lines: only the first ${lines.length} are listed)`);
+      for (const g of groups) {
+        L.push(`Group "${g.name}" (${counts(g)}):`);
+        list(inGroup(g));
+      }
+      const other = otherRepertoireMoves(entries);
+      if (other.length) {
+        L.push('In no group:');
+        list(other);
+      }
+    }
     return L.join('\n');
   },
 
-  async remove_from_repertoire({ color, moves }, ctx) {
+  async remove_from_repertoire({ color, moves, group }, ctx) {
     const r = playLine(INITIAL_FEN, moves);
     if (r.error) throw new ToolError(r.error);
     const last = r.steps.at(-1);
     const key = keyOf(posFromFen(r.steps.length > 1 ? r.steps.at(-2).fen : INITIAL_FEN));
     const label = moveLabel(last.moveNumber, last.color, last.san);
     const entries = repertoire(color);
-    if (!entries.some(e => e.key === key && e.uci === last.uci)) {
-      const there = entries.filter(e => e.key === key).map(e => e.san);
-      throw new ToolError(`${label} is not in the student's ${color} repertoire after ${r.steps.length > 1 ? formatLine(initialPos(), r.steps.slice(0, -1).map(s => s.san)) : 'the initial position'}${there.length ? `; there it has ${there.join(', ')}` : ''}. get_repertoire shows its lines.`);
+    let g = group === undefined ? null : groupNamed(color, group);
+    const among = g ? entries.filter(e => e.groups.includes(g.id)) : entries;
+    if (!among.some(e => e.key === key && e.uci === last.uci)) {
+      const there = among.filter(e => e.key === key).map(e => e.san);
+      throw new ToolError(
+        `${label} is not in ${g ? `the group "${g.name}" of ` : ''}the student's ${color} repertoire after ${r.steps.length > 1 ? formatLine(initialPos(), r.steps.slice(0, -1).map(s => s.san)) : 'the initial position'}${there.length ? `; there it has ${there.join(', ')}` : ''}. get_repertoire shows its lines.`,
+      );
     }
-    removeFromRepertoire(color, key, last.uci);
-    const removed = entries.length - repertoire(color).length;
+    // (each group is its own: with no group named, the lines in no group — or the one group that has the move)
+    const loose = otherRepertoireMoves(entries).some(e => e.key === key && e.uci === last.uci);
+    if (!g && !loose) {
+      const ids = entries.find(e => e.key === key && e.uci === last.uci).groups;
+      const having = repertoireGroups(color, entries).filter(x => ids.includes(x.id));
+      if (having.length > 1) throw new ToolError(`${label} is in several groups: ${having.map(x => `"${x.name}"`).join(', ')}. Each group is separate: say which one to remove it from (group), once for each.`);
+      g = having[0];
+    }
+    const { removed } = removeFromRepertoire(color, key, last.uci, g?.id);
     ctx.emit({ type: 'ui', action: 'repertoire_updated', color });
-    return `Removed ${label} from the student's ${color} repertoire, with what followed it: ${removed} move${removed === 1 ? '' : 's'} in all.`;
+    const groups = repertoireGroups(color).length;
+    const from = g ? `the group "${g.name}" of ` : groups ? 'the lines in no group of ' : '';
+    return `Removed ${label} from ${from}the student's ${color} repertoire, with what followed it${groups ? ' there' : ''}: ${removed} move${removed === 1 ? '' : 's'} in all.${groups ? ' The other groups keep theirs.' : ''}`;
   },
 
-  async add_to_repertoire({ color, moves, comment }, ctx) {
+  async add_to_repertoire({ color, moves, comment, group }, ctx) {
     let r;
+    let made = false;
     try {
-      r = addLineToRepertoire(color, moves, comment ? String(comment).slice(0, 500) : comment);
+      r = tx(() => {
+        let g = null;
+        if (group !== undefined) {
+          g = findRepertoireGroup(color, group);
+          if (!g) {
+            g = createRepertoireGroup(color, group);
+            made = true;
+          }
+        }
+        return addLineToRepertoire(color, moves, comment ? String(comment).slice(0, 500) : comment, { group: g?.id });
+      });
     } catch (e) {
       throw new ToolError(e.message);
     }
     ctx.emit({ type: 'ui', action: 'repertoire_updated', color });
-    return `Added to the ${color} repertoire: ${r.line} (${r.added} new moves).`;
+    return `Added to the ${color} repertoire${r.group ? `, in the group "${r.group.name}"${made ? ' (a new group)' : ''}` : ''}: ${r.line} (${r.added} new moves).`;
+  },
+
+  async edit_repertoire_group({ color, action, group, new_name, keep_lines = false }, ctx) {
+    const done = text => {
+      ctx.emit({ type: 'ui', action: 'repertoire_updated', color });
+      return text;
+    };
+    try {
+      if (action === 'create') {
+        const g = createRepertoireGroup(color, group);
+        return done(`Made the group "${g.name}" in the student's ${color} repertoire. Lines go into it with add_to_repertoire (group "${g.name}").`);
+      }
+      const g = groupNamed(color, group);
+      if (action === 'rename') {
+        if (new_name === undefined) throw new ToolError('Give new_name, the group’s new name.');
+        const r = renameRepertoireGroup(g.id, new_name);
+        return done(`Renamed the group "${g.name}" of the student's ${color} repertoire to "${r.name}".`);
+      }
+      const { removed } = deleteRepertoireGroup(g.id, { keepLines: keep_lines });
+      return done(
+        keep_lines
+          ? `Deleted the group "${g.name}" of the student's ${color} repertoire; its lines stay in the repertoire (in no group, unless they are in other groups too).`
+          : `Deleted the group "${g.name}" of the student's ${color} repertoire, with its lines: ${removed} move${removed === 1 ? '' : 's'} left the repertoire (the moves other lines need stay).`,
+      );
+    } catch (e) {
+      throw e instanceof ToolError ? e : new ToolError(e.message);
+    }
+  },
+
+  async start_training_game({ fen, moves_from_start: fromStart, color, opponent = 'stockfish', rating, level, comments = 'mistakes', goal }, ctx) {
+    let pos;
+    let path = null;
+    if (fromStart) {
+      const r = playLine(INITIAL_FEN, fromStart);
+      if (r.error) throw new ToolError(`moves_from_start: ${r.error}`);
+      if (fen && keyOf(safePos(fen)) !== keyOf(r.pos))
+        throw new ToolError(`moves_from_start lead to ${r.fen}, not to the fen you gave (${fenOf(safePos(fen))}). Check the moves with play_moves, or leave fen out.`);
+      pos = r.pos;
+      path = r.steps;
+    } else pos = safePos(fen);
+    const over = outcomeText(pos);
+    if (over) throw new ToolError(`The game is already over in that position (${over}): give one with moves to play.`);
+    const side = color || pos.turn;
+    const maia = opponent === 'maia';
+    const strength = !maia && level ? PLAY_LEVELS.find(l => l.id === level) : null;
+    const shown = maia && rating !== undefined ? maiaShown(rating) : null;
+    const aim = goal ? goal.replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+    ctx.emit({
+      type: 'ui',
+      action: 'start_game',
+      fen: fenOf(pos),
+      path: path ? path.map(s => ({ uci: s.uci, san: s.san })) : null,
+      color: side,
+      ...(maia && { opponent: 'maia', rating: shown }),
+      level: strength?.id ?? null,
+      comments,
+      goal: aim || null,
+    });
+    const from = path ? `the position after ${formatLine(initialPos(), path.map(s => s.san))}` : keyOf(pos) === keyOf(initialPos()) ? 'the initial position' : `the position ${fenOf(pos)}`;
+    return [
+      `Started a training game on the student's Board screen: they play ${side} against ${maia ? `Maia, which plays like people rated ${shown ?? 'the rating they last chose for a game against it (get_board_state shows it)'}` : `Stockfish (${strength ? strength.label : 'the strength they last chose for a game'})`} from ${from}${aim ? `; the goal shown to them: ${aim}` : ''}. ${pos.turn === side ? 'It is their move.' : `${maia ? 'Maia' : 'Stockfish'} moves first.`}${maia && level ? ' (level is Stockfish’s: Maia plays at a rating.)' : ''}`,
+      comments === 'off' ? 'You are not asked about their moves during the game.' : comments === 'all' ? 'You are asked to comment on each of their moves as they play.' : 'You are asked to comment on their mistakes as they play.',
+      'When the game ends you get a message with the result: review it with them then (get_board_state shows the game). A training game they were in the middle of is paused: they can go back to it.',
+    ].join(' ');
   },
 
   async get_board_state(_input, ctx) {
@@ -521,10 +913,11 @@ const executors = {
   async speak({ text }, ctx) {
     if (!getSettings().voice?.enabled)
       return 'The student has your voice switched off, so nothing was said out loud. Do not call speak again until the app tells you the voice is on.';
-    const say = text.trim().slice(0, 2000);
+    // (a whole reply, however long: the page reads it like a book — app/js/coachReading.js)
+    const say = text.trim().slice(0, SPEAK_MAX);
     if (!say) throw new ToolError('Nothing to say.');
-    ctx.emit({ type: 'ui', action: 'speak', id: crypto.randomUUID(), text: say }); // the open page plays it
-    return 'Said out loud in the app.';
+    ctx.emit({ type: 'ui', action: 'speak', id: crypto.randomUUID(), text: say }); // the open page reads it
+    return text.trim().length > SPEAK_MAX ? `Said out loud in the app — its first ${SPEAK_MAX.toLocaleString('en')} characters (a speak call takes no more).` : 'Said out loud in the app.';
   },
 };
 

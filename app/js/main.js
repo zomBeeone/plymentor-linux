@@ -1,13 +1,16 @@
 // App shell of the Plymentor window: the games database and engines (the backend worker), top bar, routing,
 // background events, and closing cleanly when the window closes.
 import { html, render } from '../vendor/preact.js';
-import { get } from './api.js';
+import { get, post } from './api.js';
 import { startBackend, stopBackend, subscribe } from './local.js';
-import { setState, useStore, toast } from './store.js';
+import { openGamesWithRetry } from './openGames.js';
+import { state, setState, useStore, toast } from './store.js';
+import { AUTO_IMPORT_CHECK_MS, runAutoImportCycle } from './autoImport.js';
 import { applyBoardTheme } from './board-theme.js';
 import { useRoute } from './router.js';
 import { cls } from './util.js';
 import { initCoach, onCoachUi } from './coachTerm.js';
+import { engineDescription } from './engine.js';
 import { initVoice } from './voice.js';
 import { UpdateBanner } from './update.js';
 import { Analysis } from './views/Analysis.js';
@@ -50,7 +53,7 @@ function App() {
         ${running.map(
           j => html`<a class="pill busy link" href="#/games" title="Batch analysis in progress">Analysing ${j.progress?.gamesDone ?? 0}/${j.progress?.gamesTotal ?? '?'} games</a>`,
         )}
-        <span class=${cls('pill', s.status?.engine?.ok ? 'ok' : 'warn')} title=${s.status?.engine?.ok ? `Stockfish runs on this computer${s.status.engine.threaded ? ' (multi-threaded)' : ' (single thread)'}` : s.status?.engine?.error || 'Starting Stockfish…'}>
+        <span class=${cls('pill', s.status?.engine?.ok ? 'ok' : 'warn')} title=${s.status?.engine?.ok ? `${s.status.engine.name}: ${engineDescription(s.status.engine)}` : s.status?.engine?.error || 'Starting Stockfish…'}>
           ${s.status?.engine?.ok ? s.status.engine.name : s.status ? 'Engine error' : 'Engine…'}
         </span>
         <${CoachPill} s=${s} />
@@ -112,20 +115,12 @@ function holdDatabase() {
   });
 }
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-async function openGames() {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await startBackend(LOCAL_PROFILE_ID);
-    } catch (e) {
-      // the previous page's worker may still be closing the database files
-      const locked = /NoModificationAllowed|locked|access handle/i.test(`${e.name} ${e.message}`);
-      if (!locked || attempt >= 8) throw e;
-      await stopBackend();
-      await sleep(500);
-    }
-  }
+function openGames() {
+  return openGamesWithRetry({
+    userId: LOCAL_PROFILE_ID,
+    startBackend,
+    stopBackend,
+  });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -168,6 +163,44 @@ async function boot() {
     .then(r => setState({ exercisesDue: r.due }))
     .catch(() => {});
   render(html`<${App} />`, document.getElementById('app'));
+
+  let autoImportRunning = false;
+  const triggerAutoImport = async ({ force = false } = {}) => {
+    if (autoImportRunning || !state.settings) return;
+    autoImportRunning = true;
+    try {
+      await runAutoImportCycle({
+        settings: state.settings,
+        postImpl: post,
+        force,
+        onSettings: next => setState({ settings: next }),
+        onGamesChanged: res => {
+          window.dispatchEvent(new Event('cc:games-changed'));
+          toast(`Auto-imported ${res.imported} new game${res.imported === 1 ? '' : 's'}.`, 'success', 4000);
+        },
+        onStatus: (provider, status) =>
+          setState(s => ({ autoImportStatus: { ...(s.autoImportStatus || {}), [provider]: status } })),
+      });
+    } finally {
+      autoImportRunning = false;
+    }
+  };
+  triggerAutoImport({ force: true });
+  setInterval(triggerAutoImport, AUTO_IMPORT_CHECK_MS);
+  window.addEventListener('online', () => triggerAutoImport({ force: true }));
+  window.addEventListener('offline', () => {
+    const accounts = state.settings?.accounts || {};
+    for (const provider of ['lichess', 'chesscom']) {
+      if (accounts[provider]?.autoImport?.enabled) {
+        setState(s => ({
+          autoImportStatus: {
+            ...(s.autoImportStatus || {}),
+            [provider]: { state: 'offline', message: 'Offline — auto-import paused until back online', at: Date.now() },
+          },
+        }));
+      }
+    }
+  });
 }
 
 boot();

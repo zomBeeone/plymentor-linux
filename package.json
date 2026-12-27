@@ -1,7 +1,7 @@
 {
   "name": "plymentor",
   "productName": "Plymentor",
-  "version": "1.0.1",
+  "version": "1.3.5",
   "private": true,
   "description": "Plymentor by Studio Nox: chess training desktop app with an AI coach (Claude Code, Codex or Antigravity CLI with your own subscription), Stockfish, your games and the coach's voice, all on your computer",
   "author": "Studio Nox",
@@ -92,6 +92,7 @@
     "asarUnpack": [
       "node_modules/node-pty/**",
       "build/desktop/mcp.cjs",
+      "build/desktop/stockfish/**",
       "build/app/voice/**",
       "build/app/engine/**",
       "build/app/js/sqlite3.wasm",
@@ -144,6 +145,14 @@
         "rpm"
       ],
       "executableName": "plymentor",
+      "publish": [
+        {
+          "provider": "github",
+          "owner": "zomBeeone",
+          "repo": "plymentor-linux",
+          "releaseType": "release"
+        }
+      ],
       "icon": "build/resources/icon.png",
       "category": "Game",
       "synopsis": "Chess training with an AI coach and Stockfish",

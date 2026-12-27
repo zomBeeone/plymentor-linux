@@ -23,6 +23,27 @@ test('moves as books write them', () => {
     findMoves('12.Nxe5+ 12...Bxf7# O-O-O exd5 Nbd7 e8=Q').map(m => m.words),
     ['12. knight takes e5, check', '12... bishop takes f7, checkmate', 'castles queenside', 'e takes d5', 'knight from b to d7', 'e8, promoting to a queen'],
   );
+  // (the file a on its own is the word "a" to a voice: said with its piece)
+  assert.deepEqual(findMoves('17.axb5 Rad1 Nab3 a4').map(m => m.words), ['17. a-pawn takes b5', 'a-rook to d1', 'a-knight to b3', 'a4']);
+});
+
+test('moves as some books and scans write them: X for a capture, castling with a space, m for mate, a number glued to the word before it, a scan’s cut numbers', () => {
+  assert.deepEqual(moves('16 f4 NXd3 17 QXd3 eXd5 8.Nf5 O- O 9.O - O-O'), ['16.f4', 'Nxd3', '17.Qxd3', 'exd5', '8.Nf5', 'O-O', '9.O-O-O']);
+  const [mate] = findMoves('2.Ne7m');
+  assert.deepEqual([label(mate), mate.check, mate.words], ['2.Ne7', '#', '2. knight to e7, checkmate']);
+  // (a PDF's text that lost a line break: the move number right after a word or a full stop — not after a square)
+  assert.deepEqual(moves('changes completely.1...h5! 2.Ka3 The right way was2...Ke7! but not 29.Ra1...Kb2'), ['1...h5', '2.Ka3', '2...Ke7', '29.Ra1']);
+  // a diagram's mark of the side to move before the first move
+  assert.deepEqual(moves('10-11\nB?23...Ke4 24.Nxf6+'), ['23...Ke4', '24.Nxf6']);
+  // a scanner's OCR: numbers cut in two, an l for 1, bullets for dots — and not a misread square's digit
+  assert.deepEqual(moves('13 ... Na5\n1 4.Nxe4 dxe4 1 5 . . . Bd5 1 6 .Nf5 l 7 .Re4 20 ••• Rc7 l.c7'), ['13...Na5', '14.Nxe4', 'dxe4', '15...Bd5', '16.Nf5', '17.Re4', '20...Rc7', '1.c7']);
+  assert.deepEqual(moves('4.Bxc6 dx¢6 5.d4'), ['4.Bxc6', '5.d4']);
+  // what a scan's moves may be read as (ocr): not a word ("fixed" is no f1xe4), nor a piece's way ("Kc7-b7-a6"); long
+  // algebraic with a letter for a digit, a pawn's capture by its files ("10 e5 de": d takes on e)
+  const ocr = text => findMoves(text, { ocr: true }).map(label);
+  assert.deepEqual(ocr('the pawns fixed on c5 18.Racl Kc7-b7-a6 19.Rfcl'), ['c5', '18.Rac1', '19.Rfc1']);
+  assert.deepEqual(ocr('3. Bfl-g2 d7-d5 5. Qdl-a4+ RaS-bS. If 10 e5 de, then'), ['3.Bf1g2', 'd7-d5', '5.Qd1a4', 'Ra5b5', '10.e5', 'dxe2']);
+  assert.deepEqual(findMoves('24. RaS-bS', { ocr: true })[0].sans, ['Ra5b5', 'Ra5b8', 'Ra8b5', 'Ra8b8']);
 });
 
 test('sentences: moves keep their dots, headings stand alone, long move lists are cut', () => {
@@ -119,6 +140,91 @@ test('the board follows the book: a move number going back — to the game after
 test('the board follows the book: a position it cannot know, and a game from a diagram', () => {
   // a game in the middle (from a diagram the book shows): no position for its moves
   assert.deepEqual(track('21.Nf5 gxf5 22.Qg3+').list, ['-', '-', '-']);
+});
+
+test('the board follows the book: a first move named in a sentence starts no game; a book’s games are games of their own', () => {
+  // "1.d4" in a sentence, the game going on after it: no new game, and 5.O-O where the game is
+  let r = track('1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 4.Ba4 Nf6. The analysis of 1.d4 is another story. 5.O-O Be7');
+  assert.deepEqual(r.list, ['e4@0', 'e5@1', 'Nf3@2', 'Nc6@3', 'Bb5@4', 'a6@5', 'Ba4@6', 'Nf6@7', '-', 'O-O@8', 'Be7@9']);
+  assert.equal(r.trees.length, 1);
+  // games one after the other, the same first moves: each a game of its own (the moves of one do not stray into
+  // another's)
+  r = track('4465 1 d4 Nf6 2 c4 e6 3 Nc3 Bb4 4 Qc2 O-O\n4466 1 d4 Nf6 2 c4 g6 3 Nc3 d5 4 cxd5 Nxd5 5 e4 Nxc3');
+  assert.equal(r.trees.length, 2);
+  assert.ok(r.moves.every(m => m.node));
+  assert.deepEqual(r.trees[1].mainline().map(n => n.san).slice(1), ['d4', 'Nf6', 'c4', 'g6', 'Nc3', 'd5', 'cxd5', 'Nxd5', 'e4', 'Nxc3']);
+  // a scan's move number cut in two, "1 0.Bc2": the game's 10th move (not a puzzle 1's 0th)
+  r = track('1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 4.Ba4 Nf6 5.O-O Be7 6.Re1 b5 7.Bb3 d6 8.c3 O-O 9.h3 Na5 1 0.Bc2 c5 1 1.d4 Qc7');
+  assert.ok(r.moves.every(m => m.node));
+  assert.deepEqual(r.moves.slice(-4).map(label), ['10.Bc2', 'c5', '11.d4', 'Qc7']);
+});
+
+test('the board follows the book: back from notes to the line they left, where the reply right after the move can be played', () => {
+  // the first line read (2.Qh5) is not the main line; after the notes on 3...Nf6 and 3...f5, "4.c3 Bb6" goes on after
+  // 3...Bc5 — the one line where Black's bishop can go to b6
+  const r = track('1.e4 e5 2.Qh5 Nc6 3.Bc4 g6 is a mistake. Instead 2.Nf3 Nc6 3.Bc4 Bc5. If 3...Nf6 4.Ng5; and if 3...f5 4.d3. 4.c3 Bb6');
+  const c3 = r.moves.find(m => m.san === 'c3');
+  assert.deepEqual([c3.node.parent.san, r.moves.at(-1).node?.san], ['Bc5', 'Bb6']);
+  // the page's running head before its first move: that move is only shown, but the next one goes on after it
+  assert.deepEqual(track('1.e4 e5 2.Nf3 Nc6 3.Bb5', 'The Spanish Game\nNf6 4.O-O Be7').list, ['e4@0', 'e5@1', 'Nf3@2', 'Nc6@3', 'Bb5@4', 'Nf6?@5', 'O-O@6', 'Be7@7']);
+});
+
+test('the board follows the book: a move the text lost (misread by a scan) put back when only it lets the moves after it be played', () => {
+  // "dxc6" misread: of Black's moves, only 4...dxc6 lets 5.d4 exd4 6.Qxd4 Qxd4 7.Nxd4 Bd7 be played
+  let r = track('1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 4.Bxc6 dx¢6 5.d4 exd4 6.Qxd4 Qxd4 7.Nxd4 Bd7');
+  assert.deepEqual(r.list, ['e4@0', 'e5@1', 'Nf3@2', 'Nc6@3', 'Bb5@4', 'a6@5', 'Bxc6@6', 'd4@8', 'exd4@9', 'Qxd4@10', 'Qxd4@11', 'Nxd4@12', 'Bd7@13']);
+  const lost = r.moves[7].node.parent;
+  assert.deepEqual([lost.san, lost.bookInferred, lost.bookShown], ['dxc6', true, false]);
+  // more than one move would do: none is put in
+  r = track('1.e4 e5 2.Nf3 N?6 3.Bb5 a6');
+  assert.deepEqual(r.list, ['e4@0', 'e5@1', 'Nf3@2', '-', '-']);
+});
+
+test('moves whose figurine the PDF lost: played as the one piece that can make them, then as the piece the book’s glyph has shown it is', () => {
+  // (a figurine font without Unicode for its glyphs: its knight comes out as one character, its bishop as another)
+  const N = '';
+  const B = '';
+  const text = `1.${N}f3 ${N}f6 2.c4 g6 3.${N}c3 ${B}g7 4.e4 d6 5.d4 O-O 6.${N}e2 ${N}bd7`;
+  const r = track(text);
+  assert.deepEqual(r.list, ['Nf3@0', 'Nf6@1', 'c4@2', 'g6@3', 'Nc3@4', 'Bg7@5', 'e4@6', 'd6@7', 'd4@8', 'O-O@9', 'Ne2@10', 'Nbd7@11']);
+  // (6.Ne2: a bishop, the queen and the king could go there too — the knight, as the glyph has been three times)
+  assert.deepEqual(
+    r.moves.filter(m => m.glyph).map(m => m.words),
+    ['1. knight to f3', 'knight to f6', '3. knight to c3', 'bishop to g7', '6. knight to e2', 'knight from b to d7'],
+  );
+  // not known yet, and more than one piece can go there: not played
+  assert.deepEqual(track(`1.e4 e5 2.${N}f3`).list, ['e4@0', 'e5@1', '-']);
+  // what is no lost figurine: a pawn's capture, Black's dots, a word, a piece's letter
+  assert.deepEqual(moves('1.d4 d5 2.c4 dxc4 3.e3 b5 ...e6 4.a4 Nc6'), ['1.d4', 'd5', '2.c4', 'dxc4', '3.e3', 'b5', '...e6', '4.a4', 'Nc6']);
+  assert.ok(findMoves('He went to e4 and Nf3 then.').every(m => !m.glyph));
+});
+
+test('lost figurines as a scanner’s OCR writes them: junk of up to four characters, its numbers and checks; the moves after one tell its piece; “�” is never learnt', () => {
+  // (Pump Up's knight "lLl", bishop ".t", queen "'1W", rook "g"; check as t; a number cut in two; a square with an l)
+  const read = findMoves("1 5 .lLld6t .txd6 16.exd6 '1Wb6 17.gc1 �fl", { ocr: true });
+  assert.deepEqual(
+    read.map(m => [label(m), m.glyph || null, m.check]),
+    [
+      ['15.Nd6', 'lLl', '+'],
+      ['Nxd6', '.t', ''],
+      ['16.exd6', null, ''],
+      ['Nb6', "'1W", ''],
+      ['17.Nc1', 'g', ''],
+      ['Nf1', '�', ''],
+    ],
+  );
+  // not lost figurines: squares' pairs, names, a move number glued to an evaluation, a promotion glued to a move
+  assert.ok(findMoves('the squares g5/e4 and d6/d8; Tal and Marcel; 8.Bb2+–6.Bf2 Be7, 5.f8=QRa1+ Kg7', { ocr: true }).every(m => !m.glyph));
+  // "�" — any piece the OCR could not tell —: the moves after it tell which (2.Nf3: only a knight's 3.g5 can follow)
+  const G = '�';
+  assert.deepEqual(track(`1.e4 e5 2.${G}f3 d6 3.${G}g5`).list, ['e4@0', 'e5@1', 'Nf3@2', 'd6@3', 'Ng5@4']);
+  // and never learnt from the moves only a knight could make: 5.?e2 may be the queen's, the bishop's, the king's
+  const knights = `1.${G}f3 ${G}f6 2.${G}c3 ${G}c6 3.e4 e5 4.d3 d6 5.${G}e2`;
+  assert.equal(track(knights).list.at(-1), '-');
+  assert.equal(track(knights.replaceAll(G, '')).list.at(-1), 'Ne2@8');
+  // a number cut in two goes on from the numbers written before it, when the line itself is lost ("13.??": not a move)
+  const lost = track('1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 4.Ba4 Nf6 5.O-O Be7 6.Re1 b5 7.Bb3 d6 8.c3 O-O 9.h3 Na5 10.Bc2 c5 11.d4 Qc7 12.Nbd2 cxd4 13.?? 14.Nf1 Bd7 1 5.Ne3');
+  assert.equal(lost.moves.at(-1).num, 15);
 });
 
 test('descriptive notation: compact, spaced and old-style moves, castling, checks, captures named by what they take', () => {

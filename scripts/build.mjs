@@ -1,24 +1,29 @@
 // Builds the desktop app into build/:
 //   build/app/        the window: index.html, about.html, licenses.html, LICENSE.txt, css, assets (with the Studio Nox logo, cut out
-//                     of branding/), data/openings, js/ (bundled screens and workers), engine/ (Stockfish WebAssembly),
-//                     voice/ (onnxruntime for the natural voice)
+//                     of branding/), data/openings, js/ (bundled screens and workers), engine/ (Stockfish WebAssembly,
+//                     Maia 3's model), voice/ (onnxruntime for the natural voice and Maia)
 //   build/desktop/    the main process (main.mjs), the window's preload (preload.cjs), the coaches' MCP server (mcp.cjs),
-//                     the game database's processes (gigabase-job.mjs: unpacking and indexing; gigabase-query.mjs)
+//                     the game database's processes (gigabase-job.mjs: unpacking and indexing; gigabase-query.mjs),
+//                     Stockfish, the program (stockfish/)
 //   build/resources/  the icon electron-builder puts on the .exe, the portable .exe's splash
 // `npm start` runs it with Electron; `npm run dist` packages it into release/ (portable .exe and installer).
 import { build } from 'esbuild';
 import { builtinModules } from 'node:module';
-import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { APP_VERSION } from '../shared/protocol.js';
+import { REPOSITORIES, repositoryUrl } from '../desktop/repository.js';
+import { maiaModel, MAIA_MODEL } from './maia-model.mjs';
+import { stockfishNative, STOCKFISH_NATIVE, STOCKFISH_NATIVE_URL } from './stockfish-native.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = join(root, 'build');
 const web = join(out, 'app');
 const nm = join(root, 'node_modules');
-const SOURCE_URL = 'https://github.com/zomBeeone/plymentor';
+const LINUX = process.platform === 'linux';
+const SOURCE_URL = repositoryUrl();
 
 const t0 = Date.now();
 rmSync(out, { recursive: true, force: true });
@@ -32,17 +37,66 @@ copy('app/index.html', 'index.html');
 copy('app/licenses.html', 'licenses.html');
 copy('app/css', 'css');
 copy('app/assets', 'assets');
+// (the pages' links to the source code: the repository this system's releases are built from)
+if (LINUX)
+  for (const page of ['index.html', 'licenses.html', 'about.html']) {
+    const file = join(web, page);
+    if (existsSync(file)) writeFileSync(file, readFileSync(file, 'utf8').replace(new RegExp(`github\\.com/zomBeeone/${REPOSITORIES.win32}(?![\\w-])`, 'g'), `github.com/zomBeeone/${REPOSITORIES.linux}`));
+  }
 mkdirSync(join(web, 'vendor'), { recursive: true });
 copy('app/vendor/chessground.base.css', 'vendor/chessground.base.css');
 copy('app/vendor/xterm.css', 'vendor/xterm.css');
 mkdirSync(join(web, 'data', 'openings'), { recursive: true });
 for (const f of ['a.tsv', 'b.tsv', 'c.tsv', 'd.tsv', 'e.tsv', 'COPYING.txt']) copy(`data/openings/${f}`, `data/openings/${f}`);
 
-// Stockfish 19 (WebAssembly, lite network): multi-threaded and single-threaded builds.
+// Stockfish 19 (WebAssembly, lite network): multi-threaded and single-threaded builds — the window's engines when
+// Stockfish, the program, is not there or cannot start.
 mkdirSync(join(web, 'engine'), { recursive: true });
 for (const f of ['stockfish-19-lite.js', 'stockfish-19-lite.wasm', 'stockfish-19-lite-single.js', 'stockfish-19-lite-single.wasm'])
   cpSync(join(nm, 'stockfish', 'bin', f), join(web, 'engine', f));
 cpSync(join(nm, 'stockfish', 'Copying.txt'), join(web, 'engine', 'COPYING.txt'));
+
+// Stockfish 19, the official program for this system with its full neural network, which the main process runs for the
+// window's engines (desktop/engines.js): downloaded once (scripts/stockfish-native.mjs), with its licence, its authors
+// and where its source is.
+if (process.platform === 'win32' || LINUX) {
+  const sf = join(out, 'desktop', 'stockfish');
+  const from = await stockfishNative();
+  mkdirSync(sf, { recursive: true });
+  for (const f of [STOCKFISH_NATIVE.program, 'COPYING.txt', 'AUTHORS.txt']) cpSync(join(from, f), join(sf, f));
+  writeFileSync(
+    join(sf, 'README.txt'),
+    `Stockfish ${STOCKFISH_NATIVE.version} — the official program of the Stockfish developers for ${STOCKFISH_NATIVE.system} (x86-64, "universal": it runs
+the fastest code the processor can), with its neural network inside: ${STOCKFISH_NATIVE.program} is ${STOCKFISH_NATIVE.exe} of
+${STOCKFISH_NATIVE_URL}
+(SHA-256 of the archive ${STOCKFISH_NATIVE.archiveSha256};
+of the program ${STOCKFISH_NATIVE.exeSha256}).
+
+Stockfish is free software under the GNU General Public License, version 3 (COPYING.txt); its authors are in
+AUTHORS.txt. Its source code — the corresponding source of this program — is at
+${STOCKFISH_NATIVE.source}
+and in that release's archive (${STOCKFISH_NATIVE.release}).
+Plymentor runs it as a separate program and talks to it in the UCI protocol.
+`,
+  );
+}
+
+// Maia 3, the human-like engine beside Stockfish: its model (run by js/maia.js with onnxruntime-web), downloaded once
+// (scripts/maia-model.mjs), and where it comes from.
+cpSync(await maiaModel(), join(web, 'engine', 'maia3.onnx'));
+writeFileSync(
+  join(web, 'engine', 'MAIA-NOTICE.txt'),
+  `Maia 3 — the human-like chess engine of the Computational Social Science Lab (CSSLab) of the University of Toronto
+(https://www.maiachess.com). maia3.onnx is the model file maiachess.com runs (its model version 3.1):
+${MAIA_MODEL.path} of ${MAIA_MODEL.repository} at commit ${MAIA_MODEL.commit}
+(${MAIA_MODEL.bytes} bytes, SHA-256 ${MAIA_MODEL.sha256}).
+
+Maia 3's code and models (https://github.com/CSSLab/maia3) are licensed under the GNU Affero General Public License,
+version 3 — the licence of Plymentor itself, whose text is in LICENSE.txt; the repository of maiachess.com, which the
+file comes from, is licensed under the GNU General Public License, version 3. Plymentor runs it with onnxruntime-web
+(MIT, Microsoft).
+`,
+);
 
 // SQLite (WebAssembly) for the games database.
 mkdirSync(join(web, 'js'), { recursive: true });
@@ -204,6 +258,8 @@ await Promise.all([
   build({ ...browser, entryPoints: { backend: join(root, 'app/js/backend/worker.js') } }),
   // the ONNX runtime's wasm files are copied to /voice/ above
   build({ ...browser, entryPoints: { voice: join(root, 'app/js/voice/worker.js') }, external: ['onnxruntime-node', 'sharp'] }),
+  // Maia's worker: onnxruntime-web's build that loads its WebAssembly (the voice's, in /voice/) instead of carrying it
+  build({ ...browser, entryPoints: { maia: join(root, 'app/js/maia/worker.js') }, conditions: ['onnxruntime-web-use-extern-wasm'] }),
   // the Book reader's worker for the diagrams of scanned pages
   build({ ...browser, entryPoints: { bookscan: join(root, 'app/js/books/worker.js') } }),
   build({ ...node, format: 'esm', entryPoints: [join(root, 'desktop/main.js')], outfile: join(out, 'desktop', 'main.mjs'), external: ['electron', 'node-pty'], banner: { js: requireShim }, plugins: [optionalPackages] }),

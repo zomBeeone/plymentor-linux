@@ -16,9 +16,13 @@ export const gameHash = ({ white, black, date, result, startFen, ucis }) => sha1
 const activeCollections = new Set();
 
 export class PgnImporter {
-  /** onGame({ id, hash, duplicate }) is called for every game read. */
-  constructor({ name, source, onGame }) {
-    this.collectionId = run('INSERT INTO collections (name, source, created_at) VALUES (?, ?, ?)', String(name).slice(0, 200), source, now()).id;
+  /**
+   * onGame({ id, hash, duplicate }) is called for every game read. reuse: into the newest collection of that name and
+   * source, when there is one (never one another import is still filling).
+   */
+  constructor({ name, source, onGame, reuse = false }) {
+    const same = reuse ? all('SELECT id FROM collections WHERE name = ? AND source = ? ORDER BY id DESC', String(name).slice(0, 200), source).find(c => !activeCollections.has(c.id)) : null;
+    this.collectionId = same?.id ?? run('INSERT INTO collections (name, source, created_at) VALUES (?, ?, ?)', String(name).slice(0, 200), source, now()).id;
     activeCollections.add(this.collectionId);
     this.onGame = onGame || null;
     this.stats = { collectionId: this.collectionId, imported: 0, duplicates: 0, errors: 0, skipped: 0, ids: [] };
@@ -309,6 +313,16 @@ export function getGame(id) {
     headers: json(g.headers, {}),
     analysis: a ? { ...json(a.data), nodes: a.nodes, updatedAt: a.updated_at } : null,
   };
+}
+
+/**
+ * A game's moves alone, for its moving picture in the Games list (components/GamePreview.js): { id, startFen (null: the
+ * initial position), moves (uci), sans, result }, or null.
+ */
+export function gameMoves(id) {
+  const g = get('SELECT id, start_fen, moves, sans, result FROM games WHERE id = ?', Number(id));
+  if (!g) return null;
+  return { id: g.id, startFen: g.start_fen || null, moves: g.moves ? g.moves.split(' ') : [], sans: g.sans ? g.sans.split(' ') : [], result: g.result || '*' };
 }
 
 /** Deletes games (their positions and analyses go with them). Returns { deleted }. */

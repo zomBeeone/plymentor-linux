@@ -1,11 +1,12 @@
 // The app's local API, served inside the backend worker: the same /api/... requests the screens made to the local
 // server of Chess Coach 1.x, answered in the window from the games database and the Stockfish workers. Nothing here
 // goes over the network (except the optional Lichess / Chess.com requests in online.js).
-import { run, get, all, now, json, exportDatabase, restoreDatabase } from './db.js';
+import { run, get, all, tx, now, json, exportDatabase, restoreDatabase } from './db.js';
 import { getSettings, updateSettings, publicSettings } from './settings.js';
 import { evaluate, evaluateMove, playMove, PLAY_LEVELS, engineInfo, restartEngines } from './engine/pool.js';
-import { PgnImporter, listGames, getGame, collections, players, explorer, myNames, allGameIds, deleteGames } from './games.js';
-import { importFromLichess, importFromChessCom, lichessExplorer } from './online.js';
+import { maiaPredict, maiaMove, maiaInfo, stopMaia, studentRating } from './engine/maia.js';
+import { PgnImporter, listGames, getGame, gameMoves, collections, players, explorer, myNames, allGameIds, deleteGames } from './games.js';
+import { importFromLichess, importFromChessCom, lichessExplorer, fetchLichessAccount, fetchChessComAccount } from './online.js';
 import { lookup, bookMoves, search as searchOpenings, openingCount } from './chess/openings.js';
 import { posFromFen, keyOf, INITIAL_FEN, ChessError } from './chess/core.js';
 import { describePosition } from './chess/features.js';
@@ -20,7 +21,16 @@ import {
   removeFromRepertoire,
   importRepertoirePgn,
   reviewRepertoireMove,
+  repertoireProgress,
+  recordLineProgress,
+  resetLineProgress,
   repertoireStats,
+  repertoireGroups,
+  findRepertoireGroup,
+  createRepertoireGroup,
+  renameRepertoireGroup,
+  deleteRepertoireGroup,
+  removeFromRepertoireGroup,
   listExercises,
   deleteExercise,
   reviewExercise,
@@ -55,6 +65,7 @@ export const setStorageInfo = info => Object.assign(storage, info);
 route('GET', '/api/status', async () => ({
   version: APP_VERSION,
   engine: await engineInfo(),
+  maia: maiaInfo(),
   openings: openingCount(),
   games: get('SELECT COUNT(*) n FROM games').n,
   analyzed: get('SELECT COUNT(*) n FROM analyses').n,
@@ -69,8 +80,96 @@ route('POST', '/api/settings', ({ body }) => {
   else patch.lichessToken = String(patch.lichessToken).trim();
   const before = JSON.stringify(getSettings().engine);
   updateSettings(patch);
-  if (JSON.stringify(getSettings().engine) !== before) restartEngines();
+  if (JSON.stringify(getSettings().engine) !== before) {
+    restartEngines();
+    stopMaia(); // (started again with its new threads when next asked)
+  }
   return publicSettings();
+});
+
+const sameName = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+
+/** An account goes (disconnected, or another one in its place): the student's usernames without the name connecting it
+ *  added — not one they typed themselves; one the other site's account has too becomes that account's to take out. */
+function withoutAccount(cur, provider) {
+  const usernames = cur.profile?.usernames || [];
+  const gone = cur.accounts?.[provider];
+  if (!gone?.addedUsername) return { usernames, accounts: {} };
+  const otherSite = provider === 'lichess' ? 'chesscom' : 'lichess';
+  const other = cur.accounts?.[otherSite];
+  if (sameName(other?.username, gone.username)) return { usernames, accounts: { [otherSite]: { ...other, addedUsername: true } } };
+  return { usernames: usernames.filter(u => !sameName(u, gone.username)), accounts: {} };
+}
+
+route('POST', '/api/accounts/connect', async ({ body }) => {
+  const { provider, username } = obj(body);
+  if (provider !== 'lichess' && provider !== 'chesscom') throw new HttpError(400, 'Unknown account provider');
+  const account = provider === 'lichess' ? await fetchLichessAccount(username) : await fetchChessComAccount(username);
+  const cur = getSettings();
+  const prev = cur.accounts?.[provider];
+  const sameAccount = sameName(prev?.username, account.username);
+  const left = sameAccount ? { usernames: cur.profile?.usernames || [], accounts: {} } : withoutAccount(cur, provider);
+  const hasName = left.usernames.some(u => sameName(u, account.username));
+  const usernames = hasName ? left.usernames : [...left.usernames, account.username];
+  const nextAccount = { ...account, addedUsername: !hasName || (sameAccount && prev.addedUsername), ...(sameAccount ? { autoImport: prev.autoImport } : {}) };
+  updateSettings({ accounts: { ...left.accounts, [provider]: nextAccount }, accountDrafts: { [provider]: account.username }, profile: { usernames } });
+  const settings = publicSettings();
+  return { account: settings.accounts[provider], settings };
+});
+
+route('POST', '/api/accounts/auto-import', ({ body }) => {
+  const { provider, enabled } = obj(body);
+  if (provider !== 'lichess' && provider !== 'chesscom') throw new HttpError(400, 'Unknown account provider');
+  if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled must be a boolean');
+  const cur = getSettings();
+  const existing = cur.accounts?.[provider];
+  if (!existing) throw new HttpError(400, 'Account is not connected');
+  updateSettings({
+    accounts: {
+      [provider]: {
+        ...existing,
+        autoImport: {
+          enabled,
+          lastSyncAt: existing.autoImport?.lastSyncAt ?? null,
+        },
+      },
+    },
+  });
+  const settings = publicSettings();
+  return { account: settings.accounts[provider], settings };
+});
+
+route('POST', '/api/accounts/auto-import/sync', ({ body }) => {
+  const { provider, username, syncedAt } = obj(body);
+  if (provider !== 'lichess' && provider !== 'chesscom') throw new HttpError(400, 'Unknown account provider');
+  const cur = getSettings();
+  const existing = cur.accounts?.[provider];
+  if (!existing) throw new HttpError(400, 'Account is not connected');
+  // (another account was connected during the import: its own games have not come yet)
+  if (username !== undefined && !sameName(String(username), existing.username)) return { account: existing, settings: publicSettings() };
+  const ts = syncedAt === undefined ? Date.now() : Number(syncedAt);
+  if (!Number.isFinite(ts) || ts <= 0) throw new HttpError(400, 'Invalid sync timestamp');
+  updateSettings({
+    accounts: {
+      [provider]: {
+        ...existing,
+        autoImport: {
+          enabled: !!existing.autoImport?.enabled,
+          lastSyncAt: Math.min(Math.round(ts), 9_999_999_999_999),
+        },
+      },
+    },
+  });
+  const settings = publicSettings();
+  return { account: settings.accounts[provider], settings };
+});
+
+route('POST', '/api/accounts/disconnect', ({ body }) => {
+  const { provider } = obj(body);
+  if (provider !== 'lichess' && provider !== 'chesscom') throw new HttpError(400, 'Unknown account provider');
+  const { usernames, accounts } = withoutAccount(getSettings(), provider);
+  updateSettings({ accounts: { ...accounts, [provider]: null }, accountDrafts: { [provider]: '' }, profile: { usernames } });
+  return { ok: true, settings: publicSettings() };
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -92,6 +191,18 @@ route('POST', '/api/engine/play', ({ body }) => {
 });
 
 route('GET', '/api/engine/levels', () => PLAY_LEVELS);
+
+// Maia, the human-like engine: what players of a rating choose (the live panel streams through the worker's 'maia'
+// messages), and its move in a training game.
+route('POST', '/api/maia/predict', ({ body }) => {
+  const { fen, ratings, opponent } = obj(body);
+  return maiaPredict(fen, { ratings: Array.isArray(ratings) ? ratings.slice(0, 12) : undefined, opponent });
+});
+
+route('POST', '/api/maia/play', ({ body }) => {
+  const { fen, rating } = obj(body);
+  return maiaMove(fen, rating, { opponent: studentRating() ?? undefined });
+});
 
 route('GET', '/api/position/features', ({ query }) => ({ text: describePosition(posFromFen(fenParam(query))) }));
 
@@ -121,8 +232,8 @@ route('POST', '/api/games/import', async ({ body, query }) => {
 });
 
 route('POST', '/api/games/import-online', async ({ body }) => {
-  const { site, username, max, months, perfType } = obj(body);
-  const stats = site === 'chesscom' ? await importFromChessCom({ username, months }) : await importFromLichess({ username, max, perfType });
+  const { site, username, max, months, perfType, since, auto } = obj(body);
+  const stats = site === 'chesscom' ? await importFromChessCom({ username, months, since, auto: auto === true }) : await importFromLichess({ username, max, perfType, since, auto: auto === true });
   return { ...stats, ids: stats.ids.slice(0, 2000) };
 });
 
@@ -133,6 +244,12 @@ route('GET', '/api/collections', () => collections());
 
 route('GET', '/api/games/:id', ({ params }) => {
   const g = getGame(params.id);
+  if (!g) throw new HttpError(404, 'Game not found');
+  return g;
+});
+/** A game's moves alone (the Games list's moving picture of a game under the cursor). */
+route('GET', '/api/games/:id/moves', ({ params }) => {
+  const g = gameMoves(params.id);
   if (!g) throw new HttpError(404, 'Game not found');
   return g;
 });
@@ -237,31 +354,63 @@ route('POST', '/api/backup/restore', async ({ body }) => {
 
 route('GET', '/api/repertoire', ({ query }) => {
   const color = query.color === 'black' ? 'black' : 'white';
-  return { color, entries: repertoire(color), stats: repertoireStats(color) };
+  const entries = repertoire(color);
+  return { color, entries, stats: repertoireStats(color), groups: repertoireGroups(color, entries), progress: repertoireProgress(color) };
+});
+/** A line gone through in Learn, or drilled right in between: body { color, line (its moves, uci), event: 'shown' | 'drilled', group (its id; 0: no group) }. */
+route('POST', '/api/repertoire/lines', ({ body }) => {
+  const { color, line, event, group } = obj(body);
+  return recordLineProgress(color, String(line || ''), event, group);
+});
+/**
+ * Lines to learn again from the start (a group's ↺): body { color, group (its id; 0: no group), lines (their ids: moves,
+ * uci), moves (the repertoire's ids whose drill schedule starts again there) } — learn.js resetOf chooses them.
+ */
+route('POST', '/api/repertoire/lines/reset', ({ body }) => {
+  const { color, lines, moves, group } = obj(body);
+  return resetLineProgress(color, lines, moves ?? [], group);
 });
 route('POST', '/api/repertoire/add', ({ body }) => {
-  const { color, moves, fen, uci, comment } = obj(body);
+  const { color, moves, fen, uci, comment, group } = obj(body);
   if (color !== 'white' && color !== 'black') throw new HttpError(400, 'color must be white or black');
   if (moves) {
     if (!Array.isArray(moves) || moves.length > 80) throw new HttpError(400, 'Invalid moves');
-    return addLineToRepertoire(color, moves.map(String), comment ? String(comment).slice(0, 500) : null);
+    return addLineToRepertoire(color, moves.map(String), comment ? String(comment).slice(0, 500) : null, { group: Number(group) || null });
   }
   addMoveToRepertoire(color, fen, uci, comment ? String(comment).slice(0, 500) : null);
   return { ok: true };
 });
+/** Deletes a move, with what follows it, from one group (its id), or from the lines in no group (0): no other group's. */
 route('POST', '/api/repertoire/remove', ({ body }) => {
-  const { color, key, uci } = obj(body);
-  removeFromRepertoire(color === 'black' ? 'black' : 'white', String(key || ''), String(uci || ''));
-  return { ok: true };
+  const { color, key, uci, group } = obj(body);
+  return removeFromRepertoire(color === 'black' ? 'black' : 'white', String(key || ''), String(uci || ''), group);
 });
+/** body: { color, pgn, group (a group's id) or groupName (a group by its name, made when there is none) }. */
 route('POST', '/api/repertoire/import', ({ body }) => {
-  const { color, pgn } = obj(body);
+  const { color, pgn, group, groupName } = obj(body);
   if (color !== 'white' && color !== 'black') throw new HttpError(400, 'color must be white or black');
-  return importRepertoirePgn(color, String(pgn || '').slice(0, 5_000_000));
+  // (one transaction: a PGN that cannot be read leaves no new, empty group behind)
+  return tx(() => {
+    const named = groupName ? findRepertoireGroup(color, groupName) || createRepertoireGroup(color, groupName) : null;
+    return importRepertoirePgn(color, String(pgn || '').slice(0, 5_000_000), { group: named ? named.id : Number(group) || null });
+  });
+});
+
+// The repertoire's groups (the student's folders of lines)
+route('POST', '/api/repertoire/groups', ({ body }) => {
+  const { color, name } = obj(body);
+  return createRepertoireGroup(color, name);
+});
+route('POST', '/api/repertoire/groups/:id', ({ params, body }) => renameRepertoireGroup(params.id, obj(body).name));
+route('DELETE', '/api/repertoire/groups/:id', ({ params, query }) => deleteRepertoireGroup(params.id, { keepLines: query.keep === '1' }));
+/** Takes a line out of a group (its moves stay in the repertoire): body { key, uci } of the move. */
+route('POST', '/api/repertoire/groups/:id/remove', ({ params, body }) => {
+  const { key, uci } = obj(body);
+  return removeFromRepertoireGroup(params.id, String(key || ''), String(uci || ''));
 });
 route('POST', '/api/repertoire/review', ({ body }) => {
-  const { id, grade } = obj(body);
-  return reviewRepertoireMove(id, Math.max(0, Math.min(3, Number(grade) || 0)));
+  const { id, grade, group } = obj(body);
+  return reviewRepertoireMove(id, Math.max(0, Math.min(3, Number(grade) || 0)), group);
 });
 
 route('GET', '/api/exercises', ({ query }) => {

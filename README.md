@@ -1,6 +1,14 @@
-# Plymentor
+# Plymentor for Linux
 
-A free chess training app for Windows and Linux with an AI coach, by Studio Nox. Download it from **[plymentor.com](https://plymentor.com)** or the [latest release](https://github.com/zomBeeone/plymentor/releases/latest).
+A free chess training app with an AI coach, by Studio Nox. This is the Linux version: the same app as [Plymentor for Windows](https://github.com/zomBeeone/plymentor), with the same version numbers. Download it from **[plymentor.com](https://plymentor.com)** or the [latest release](https://github.com/zomBeeone/plymentor-linux/releases/latest).
+
+## Install
+
+- **AppImage** (most distributions): make the file executable (`chmod +x Plymentor-*-x86_64.AppImage`, or in its Properties → Permissions) and open it. It adds itself to your applications menu, and updates download only what changed.
+- **Ubuntu 22.04+, Debian 12+, Mint and the like:** `sudo apt install ./plymentor_*_amd64.deb`
+- **Fedora:** `sudo dnf install ./plymentor-*.x86_64.rpm` — **openSUSE:** `sudo zypper install --allow-unsigned-rpm ./plymentor-*.x86_64.rpm`
+
+Your games and settings are in `~/.local/share/Plymentor`. For the coach's voice with your system's voices, install `speech-dispatcher` and `espeak-ng`; the natural voice is downloaded in Settings.
 
 ## What it does
 
@@ -13,7 +21,7 @@ A free chess training app for Windows and Linux with an AI coach, by Studio Nox.
 - **Openings.** Search openings by name or ECO code, explore them with Stockfish's evaluation, your own games and your own game database (a Scid 5 database you add, read on your computer), and keep White and Black repertoires — each opening's lines in a group of its own, separate from the others: its own lines, notes and learning progress, imported from PGN with their comments — that you learn move by move and then drill from memory with spaced repetition, all together or one group at a time, and start over group by group whenever you want to learn one again.
 - **Your data stays with you.** No account and no Plymentor server: your games, analyses, notes and settings stay on your computer. Updates are signed by Studio Nox and install only when you say so.
 
-**Requirements:** Windows 10 or 11 (64-bit), or 64-bit Linux. For the coach, an account with one of the providers: a Claude Pro or Max subscription (Claude Code), ChatGPT Plus or Pro (Codex CLI), or a Google account (Antigravity CLI) — or a model server with an Anthropic-compatible address, such as Ollama on your computer (the model must be able to use tools). Plymentor installs the coach program for you with its maker's official installer.
+**Requirements:** 64-bit Linux (x86-64) — tested on Ubuntu 22.04 and 24.04, Debian 12, Fedora 42 and openSUSE Tumbleweed. For the coach, an account with one of the providers: a Claude Pro or Max subscription (Claude Code), ChatGPT Plus or Pro (Codex CLI), or a Google account (Antigravity CLI) — or a model server with an Anthropic-compatible address, such as Ollama on your computer (the model must be able to use tools). Plymentor installs the coach program for you with its maker's official installer.
 
 ## Licence
 
